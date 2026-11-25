@@ -444,11 +444,11 @@ async def test_nonprod_docs_enabled_and_csp_compatibility():
 async def test_endpoints_error_logs_omit_user_query_and_message_prefixes(caplog):
     class FailingRetrieval:
         def retrieve(self, query: str, top_k: int = 5):
-            raise RuntimeError("internal-exception-details")
+            raise RuntimeError("SECRET_EXC_RETRIEVAL_DO_NOT_LOG_789")
 
     class StubQU:
         def analyze_query(self, msg: str, preferred_language: str = "auto"):
-            raise RuntimeError("qu-internal-details")
+            raise RuntimeError("SECRET_EXC_CHAT_DO_NOT_LOG_987")
 
     q_sentinel = "PATIENT_SYMPTOM_QUERY_DO_NOT_LOG_123"
     m_sentinel = "PATIENT_CHAT_MESSAGE_DO_NOT_LOG_456"
@@ -477,11 +477,21 @@ async def test_endpoints_error_logs_omit_user_query_and_message_prefixes(caplog)
     finally:
         assert await stop_retrieval_executor() is True
 
-    # Verify traceback/error class logged internally, while raw query/message prefixes never enter log messages
-    assert "RuntimeError" in caplog.text
+    # Verify exception class logged safely while complete rendered caplog.text (including tracebacks)
+    # contains neither raw user inputs nor arbitrary exception message strings.
+    full_logs = caplog.text
+    assert "RuntimeError" in full_logs
+    assert "Traceback" not in full_logs
+    for forbidden in (
+        q_sentinel,
+        q_sentinel[:20],
+        m_sentinel,
+        m_sentinel[:20],
+        "SECRET_EXC_RETRIEVAL_DO_NOT_LOG_789",
+        "SECRET_EXC_CHAT_DO_NOT_LOG_987",
+    ):
+        assert forbidden not in full_logs
     for rec in caplog.records:
         msg = rec.getMessage()
         assert q_sentinel[:20] not in msg
         assert m_sentinel[:20] not in msg
-        assert "internal-exception-details" not in msg
-        assert "qu-internal-details" not in msg
