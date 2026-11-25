@@ -4,16 +4,28 @@ import ipaddress
 import logging
 import math
 import os
+import re
 import threading
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Callable, Deque, Dict, FrozenSet, List, Optional, Tuple
-from fastapi import FastAPI, HTTPException
+from typing import Any, Callable, Deque, Dict, FrozenSet, Iterable, List, Optional, Tuple, Union
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.core.auth import verify_candidate_token
-from app.core.config import settings
+from app.core.config import (
+    SecurityConfigSnapshot,
+    canonicalize_ip_address,
+    canonicalize_ip_token,
+    is_production_environment,
+    parse_trusted_proxy_networks,
+    resolve_security_config,
+    settings,
+)
 from app.api.endpoints import router as api_router
 from app.services.retrieval_service import get_retrieval_service
 
@@ -262,10 +274,70 @@ class RequestBodySizeLimitMiddleware:
 
 def _canonicalize_ip_token(raw_ip: str) -> str:
     """Canonicalizes IPv4, IPv6, and IPv4-mapped IPv6 addresses to compressed representation."""
-    ip_obj = ipaddress.ip_address(raw_ip.strip())
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        return ip_obj.ipv4_mapped.compressed
-    return ip_obj.compressed
+    return canonicalize_ip_token(raw_ip)
+
+
+_SENSITIVE_LOG_URL_RE = re.compile(r"postgres(?:ql)?(?:\+asyncpg)?://[^\s'\"]+", re.IGNORECASE)
+_SENSITIVE_BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
+_SENSITIVE_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}", re.IGNORECASE)
+_SECRET_ENV_NAMES = (
+    "VIVA_AUTH_SECRET",
+    "JWT_HMAC_SECRET",
+    "GEMINI_API_KEY",
+    "LLM_API_KEY",
+    "LIBERTAI_API_KEY",
+    "OPENAI_API_KEY",
+    "DATABASE_URL",
+)
+
+
+def _redact_sensitive_text(text: str) -> str:
+    redacted = _SENSITIVE_LOG_URL_RE.sub("postgresql://<redacted>", text)
+    redacted = _SENSITIVE_BEARER_RE.sub("Bearer <redacted>", redacted)
+    redacted = _SENSITIVE_TOKEN_RE.sub("<redacted-api-key>", redacted)
+    for key in _SECRET_ENV_NAMES:
+        val = os.environ.get(key)
+        if val and len(val) >= 6:
+            redacted = redacted.replace(val, "<redacted>")
+    return redacted
+
+
+def _format_trusted_proxy_label(net: Union[ipaddress.IPv4Network, ipaddress.IPv6Network]) -> str:
+    if net.prefixlen == net.max_prefixlen:
+        return net.network_address.compressed
+    return net.compressed
+
+
+def _coerce_trusted_networks(
+    trusted_proxies: Any,
+) -> Tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...]:
+    if not trusted_proxies:
+        return ()
+    if isinstance(trusted_proxies, tuple) and all(
+        isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network)) for item in trusted_proxies
+    ):
+        return trusted_proxies
+    nets: List[Union[ipaddress.IPv4Network, ipaddress.IPv6Network]] = []
+    for item in trusted_proxies:
+        if isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+            nets.append(item)
+        else:
+            nets.extend(parse_trusted_proxy_networks(str(item)))
+    return tuple(dict.fromkeys(nets))
+
+
+def _ip_in_trusted_networks(
+    ip_obj: Union[ipaddress.IPv4Address, ipaddress.IPv6Address],
+    trusted_networks: Tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...],
+) -> bool:
+    for net in trusted_networks:
+        if isinstance(ip_obj, ipaddress.IPv4Address) and isinstance(net, ipaddress.IPv4Network):
+            if ip_obj in net:
+                return True
+        elif isinstance(ip_obj, ipaddress.IPv6Address) and isinstance(net, ipaddress.IPv6Network):
+            if ip_obj in net:
+                return True
+    return False
 
 
 def _validate_positive_int(val: Any, name: str) -> int:
@@ -295,21 +367,28 @@ class SlidingWindowRateLimiter:
         window_seconds: float = RATE_LIMIT_WINDOW_SECONDS,
         max_keys: int = RATE_LIMIT_MAX_TRACKED_KEYS,
         clock_fn: Callable[[], float] = time.monotonic,
-        trusted_proxies: Optional[FrozenSet[str]] = None,
+        trusted_proxies: Optional[Union[FrozenSet[str], Iterable[str]]] = None,
     ) -> None:
         if isinstance(window_seconds, bool) or not isinstance(window_seconds, (int, float)) or not math.isfinite(window_seconds) or window_seconds <= 0:
             raise ValueError(f"window_seconds must be a finite positive number, got {window_seconds!r}")
         self.window_seconds = float(window_seconds)
         self.max_keys = _validate_positive_int(max_keys, "max_keys")
         self.clock_fn = clock_fn
-        raw_proxy_items = (
-            trusted_proxies
-            if trusted_proxies is not None
-            else [p.strip() for p in os.environ.get("RATE_LIMIT_TRUSTED_PROXIES", "").split(",") if p.strip()]
-        )
-        self.trusted_proxies: FrozenSet[str] = frozenset(_canonicalize_ip_token(p) for p in raw_proxy_items)
         self._lock = threading.Lock()
         self._buckets: "OrderedDict[Tuple[Any, ...], Deque[float]]" = OrderedDict()
+        self.trusted_proxy_networks: Tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...] = ()
+        self.trusted_proxies: FrozenSet[str] = frozenset()
+        self.configure_trusted_proxies(trusted_proxies)
+
+    def configure_trusted_proxies(
+        self,
+        trusted_proxies: Optional[Union[FrozenSet[str], Iterable[str]]] = None,
+    ) -> None:
+        nets = parse_trusted_proxy_networks(trusted_proxies)
+        labels = frozenset(_format_trusted_proxy_label(net) for net in nets)
+        with self._lock:
+            self.trusted_proxy_networks = nets
+            self.trusted_proxies = labels
 
     def reset(self) -> None:
         with self._lock:
@@ -345,15 +424,17 @@ class SlidingWindowRateLimiter:
             return True, remaining, 0
 
 
-def _resolve_client_identity_ip(scope: Scope, trusted_proxies: FrozenSet[str]) -> str:
+def _resolve_client_identity_ip(scope: Scope, trusted_proxies: Any) -> str:
     client = scope.get("client")
     raw_peer = client[0] if isinstance(client, (tuple, list)) and client and isinstance(client[0], str) else "unknown"
     try:
-        peer_ip = _canonicalize_ip_token(raw_peer)
+        peer_obj = canonicalize_ip_address(raw_peer)
+        peer_ip = peer_obj.compressed
     except ValueError:
-        peer_ip = raw_peer
+        return raw_peer
 
-    if not trusted_proxies or peer_ip not in trusted_proxies:
+    trusted_nets = _coerce_trusted_networks(trusted_proxies)
+    if not trusted_nets or not _ip_in_trusted_networks(peer_obj, trusted_nets):
         return peer_ip
 
     xff_vals: List[str] = []
@@ -366,14 +447,17 @@ def _resolve_client_identity_ip(scope: Scope, trusted_proxies: FrozenSet[str]) -
     if not xff_vals:
         return peer_ip
 
-    hops = [h.strip() for part in xff_vals for h in part.split(",") if h.strip()]
-    for hop in reversed(hops):
+    raw_hops = [h.strip() for part in xff_vals for h in part.split(",")]
+    if not raw_hops or any(not h for h in raw_hops):
+        return peer_ip
+
+    for hop in reversed(raw_hops):
         try:
-            canon_hop = _canonicalize_ip_token(hop)
+            hop_obj = canonicalize_ip_address(hop)
         except ValueError:
             return peer_ip
-        if canon_hop not in trusted_proxies:
-            return canon_hop
+        if not _ip_in_trusted_networks(hop_obj, trusted_nets):
+            return hop_obj.compressed
     return peer_ip
 
 
@@ -432,7 +516,8 @@ class SlidingWindowRateLimitMiddleware:
 
     def _evaluate_request(self, scope: Scope) -> Tuple[bool, int, int, int]:
         path = scope.get("path", "")
-        client_ip = _resolve_client_identity_ip(scope, self.limiter.trusted_proxies)
+        trusted_nets = self.limiter.trusted_proxy_networks or self.limiter.trusted_proxies
+        client_ip = _resolve_client_identity_ip(scope, trusted_nets)
 
         if path in (f"{settings.API_V1_PREFIX}/health", f"{settings.API_V1_PREFIX}/ready"):
             allowed, rem, retry = self.limiter.check_and_record(("probe", client_ip), self.probe_max_requests)
@@ -522,6 +607,120 @@ async def retention_purge_worker_loop(interval_sec: int = 3600):
     except asyncio.CancelledError:
         logger.info("Retention purge worker cancelled cleanly during application shutdown")
 
+class SanitizedInternalErrorMiddleware:
+    """
+    Innermost ASGI safety net catching unexpected non-HTTP exceptions escaping FastAPI's
+    ExceptionMiddleware *inside* CORSMiddleware and SecurityHeadersMiddleware, ensuring HTTP 500
+    responses still receive security headers and CORS headers while redacting secrets from logs.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, tracked_send)
+        except Exception as exc:
+            path = scope.get("path", "")
+            logger.error(
+                "Unhandled application error on %s (%s): %s",
+                path,
+                type(exc).__name__,
+                _redact_sensitive_text(str(exc)),
+            )
+            if response_started:
+                raise
+            resp = JSONResponse(
+                status_code=500,
+                content={"detail": "INTERNAL_SERVER_ERROR: An unexpected internal error occurred."},
+            )
+            await resp(scope, receive, send)
+
+
+class SecurityHeadersMiddleware:
+    """
+    Outermost pure ASGI middleware consistently attaching hardened security response headers
+    across normal responses, CORS preflights, middleware short-circuit errors (400/413/429/503),
+    and sanitized framework/exception responses without overwriting pre-existing headers.
+    """
+
+    def __init__(self, app: ASGIApp, *, docs_enabled: bool = True, hsts_enabled: bool = False) -> None:
+        self.app = app
+        self.docs_enabled = bool(docs_enabled)
+        self.hsts_enabled = bool(hsts_enabled)
+
+    def _compute_csp(self, path: str) -> str:
+        if self.docs_enabled and path in ("/docs", "/docs/oauth2-redirect", "/redoc"):
+            return (
+                "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+                "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+                "img-src 'self' data: https://fastapi.tiangolo.com; "
+                "font-src 'self' data: https://cdn.jsdelivr.net; "
+                "frame-ancestors 'none'; base-uri 'self'"
+            )
+        return "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+
+    def _is_sensitive_or_error(self, path: str, status_code: int) -> bool:
+        if status_code >= 400:
+            return True
+        sessions_prefix = f"{settings.API_V1_PREFIX}/sessions"
+        return (
+            path == sessions_prefix
+            or path.startswith(f"{sessions_prefix}/")
+            or path in (f"{settings.API_V1_PREFIX}/chat", f"{settings.API_V1_PREFIX}/retrieve")
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+
+        async def send_with_security_headers(message: Message) -> None:
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 200))
+                raw_headers = list(message.get("headers") or [])
+                existing_names = {k.lower() for k, _ in raw_headers}
+
+                defaults: List[Tuple[bytes, bytes]] = [
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"no-referrer"),
+                    (b"permissions-policy", b"geolocation=(), microphone=(), camera=()"),
+                    (b"content-security-policy", self._compute_csp(path).encode("ascii")),
+                ]
+                if self.hsts_enabled:
+                    defaults.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains"))
+                if self._is_sensitive_or_error(path, status_code):
+                    defaults.extend([
+                        (b"cache-control", b"no-store"),
+                        (b"pragma", b"no-cache"),
+                    ])
+
+                for hdr_name, hdr_val in defaults:
+                    if hdr_name not in existing_names:
+                        raw_headers.append((hdr_name, hdr_val))
+                        existing_names.add(hdr_name)
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from app.api.endpoints import start_retrieval_executor, stop_retrieval_executor
@@ -530,6 +729,15 @@ async def lifespan(app: FastAPI):
     active_exc: Optional[BaseException] = None
     worker_task = None
     try:
+        # 0. Revalidate live security configuration against constructed app snapshot (fail closed on drift)
+        live_sec = resolve_security_config()
+        constructed_sec = getattr(app.state, "_constructed_security_config", None)
+        if constructed_sec is not None and live_sec != constructed_sec:
+            raise RuntimeError(
+                "SECURITY_CONFIG_DRIFT: Environment, CORS, or trusted proxy configuration changed between app construction and startup."
+            )
+        is_prod = live_sec.is_production
+
         # 1. Start bounded retrieval executor (fails if prior incomplete drain is still running)
         start_retrieval_executor()
 
@@ -538,18 +746,18 @@ async def lifespan(app: FastAPI):
             await init_db()
             logger.info("Database initialized successfully on startup")
         except Exception as e:
-            logger.error(f"Database init failure on startup: {e}", exc_info=True)
-            if settings.ENVIRONMENT == "production":
-                raise RuntimeError(f"Production database startup failure: {e}")
+            logger.error("Database init failure on startup (%s): %s", type(e).__name__, _redact_sensitive_text(str(e)))
+            if is_prod:
+                raise RuntimeError("Production database startup failure") from e
 
         # 3. Pre-warm retrieval service on startup (Fail closed if required models missing)
         try:
             get_retrieval_service()
             logger.info("Retrieval service pre-warmed successfully")
         except Exception as e:
-            logger.warning(f"Retrieval pre-warm skipped or failed: {e}")
-            if settings.ENVIRONMENT == "production":
-                raise RuntimeError(f"Production retrieval pre-warm failure: {e}")
+            logger.warning("Retrieval pre-warm skipped or failed (%s): %s", type(e).__name__, _redact_sensitive_text(str(e)))
+            if is_prod:
+                raise RuntimeError("Production retrieval pre-warm failure") from e
 
         # 4. Start automated retention purge worker background task (B42-P5-06)
         purge_interval = int(getattr(settings, "RETENTION_PURGE_INTERVAL_SEC", 3600))
@@ -610,37 +818,97 @@ async def lifespan(app: FastAPI):
             raise shutdown_exc
 
 
-app = FastAPI(
-    title=settings.APP_NAME,
-    version=settings.PROJECT_VERSION,
-    description="Local Research Prototype API with Abstracted Retrieval Service (LLM Generation Disabled)",
-    docs_url="/docs",
-    redoc_url="/redoc",
-    lifespan=lifespan
-)
+def create_app(
+    security_config: Optional[SecurityConfigSnapshot] = None,
+    rate_limiter: Optional[SlidingWindowRateLimiter] = None,
+) -> FastAPI:
+    sec = security_config if security_config is not None else resolve_security_config()
+    if rate_limiter is not None:
+        active_limiter = rate_limiter
+    elif security_config is not None:
+        active_limiter = SlidingWindowRateLimiter(trusted_proxies=sec.trusted_proxy_networks)
+    else:
+        global_rate_limiter.configure_trusted_proxies(sec.trusted_proxy_networks)
+        active_limiter = global_rate_limiter
 
-# Configure CORS and Package 4 ASGI Security Middlewares (LIFO: CORSMiddleware outermost -> RequestBodySizeLimitMiddleware -> SlidingWindowRateLimitMiddleware)
-app.add_middleware(SlidingWindowRateLimitMiddleware, limiter=global_rate_limiter)
-app.add_middleware(RequestBodySizeLimitMiddleware, max_body_bytes=MAX_PAYLOAD_BYTES)
-cors_origins = settings.get_cors_origins()
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=cors_origins,
-    allow_credentials=True if cors_origins != ["*"] else False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+    app_instance = FastAPI(
+        title=settings.APP_NAME,
+        version=settings.PROJECT_VERSION,
+        description="Local Research Prototype API with Abstracted Retrieval Service (LLM Generation Disabled)",
+        docs_url="/docs" if sec.docs_enabled else None,
+        redoc_url="/redoc" if sec.docs_enabled else None,
+        openapi_url="/openapi.json" if sec.docs_enabled else None,
+        lifespan=lifespan,
+    )
+    app_instance.state._constructed_security_config = sec
 
-app.include_router(api_router, prefix=settings.API_V1_PREFIX)
+    @app_instance.exception_handler(StarletteHTTPException)
+    async def custom_http_exception_handler(request: Request, exc: StarletteHTTPException):
+        return await http_exception_handler(request, exc)
 
-@app.get("/")
-def root():
-    return {
-        "project": settings.APP_NAME,
-        "version": settings.PROJECT_VERSION,
-        "docs": "/docs",
-        "health": f"{settings.API_V1_PREFIX}/health"
-    }
+    @app_instance.exception_handler(RequestValidationError)
+    async def sanitized_validation_exception_handler(request: Request, exc: RequestValidationError):
+        errs = [
+            {
+                "loc": err.get("loc"),
+                "msg": str(err.get("msg", "Invalid input")),
+                "type": str(err.get("type", "value_error")),
+            }
+            for err in exc.errors()
+        ]
+        logger.warning("Request validation error on %s (%d error(s))", request.url.path, len(errs))
+        return JSONResponse(status_code=422, content={"detail": errs})
+
+    @app_instance.exception_handler(Exception)
+    async def sanitized_unhandled_exception_handler(request: Request, exc: Exception):
+        logger.error(
+            "Unhandled application error on %s (%s): %s",
+            request.url.path,
+            type(exc).__name__,
+            _redact_sensitive_text(str(exc)),
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "INTERNAL_SERVER_ERROR: An unexpected internal error occurred."},
+        )
+
+    # Configure Package 4 & #1C Security Middlewares (LIFO order -> outermost last):
+    # SecurityHeadersMiddleware -> CORSMiddleware -> RequestBodySizeLimitMiddleware ->
+    # SlidingWindowRateLimitMiddleware -> SanitizedInternalErrorMiddleware (inside middleware stack, outside ExceptionMiddleware)
+    app_instance.add_middleware(SanitizedInternalErrorMiddleware)
+    app_instance.add_middleware(SlidingWindowRateLimitMiddleware, limiter=active_limiter)
+    app_instance.add_middleware(RequestBodySizeLimitMiddleware, max_body_bytes=MAX_PAYLOAD_BYTES)
+    app_instance.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(sec.cors_origins),
+        allow_credentials=sec.cors_allow_credentials,
+        allow_methods=list(sec.cors_methods),
+        allow_headers=list(sec.cors_headers),
+        expose_headers=list(sec.cors_expose_headers),
+    )
+    app_instance.add_middleware(
+        SecurityHeadersMiddleware,
+        docs_enabled=sec.docs_enabled,
+        hsts_enabled=sec.hsts_enabled,
+    )
+
+    app_instance.include_router(api_router, prefix=settings.API_V1_PREFIX)
+
+    @app_instance.get("/")
+    def root():
+        payload: Dict[str, Any] = {
+            "project": settings.APP_NAME,
+            "version": settings.PROJECT_VERSION,
+            "health": f"{settings.API_V1_PREFIX}/health",
+        }
+        if sec.docs_enabled:
+            payload["docs"] = "/docs"
+        return payload
+
+    return app_instance
+
+
+app = create_app()
 
 if __name__ == "__main__":
     import uvicorn

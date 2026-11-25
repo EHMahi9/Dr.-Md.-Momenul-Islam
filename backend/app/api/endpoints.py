@@ -496,7 +496,7 @@ async def retrieve_evidence(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Retrieval error for query '{clean_query[:50]}...': {e}", exc_info=True)
+        logger.error("Retrieval endpoint internal error (%s)", type(e).__name__, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Retrieval service encountered an internal error processing your query."
@@ -709,7 +709,7 @@ async def chat_endpoint(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Chat retrieval error for message '{clean_msg[:50]}...': {e}", exc_info=True)
+        logger.error("Chat endpoint internal error (%s)", type(e).__name__, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Chat service encountered an internal error processing your request."
