@@ -41,3 +41,8 @@ Thumbs.db
 *.log
 out.txt
 analysis.txt
+
+# External versioned RC surgical corpus binaries (staged from rc-artifacts via SHA-256 verification)
+backend/app/data/dr_momenul_surgical_corpus_manifest.json
+backend/app/data/dr_momenul_surgical_embeddings.npy
+backend/app/data/dr_momenul_surgical_embeddings.meta.json
