@@ -247,11 +247,11 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
 
         if CrossEncoder is not None:
             print(f"[RetrievalService] Loading cross-encoder: {settings.RERANKER_MODEL_NAME}...")
-            self.reranker = CrossEncoder(settings.RERANKER_MODEL_NAME, device="cpu")
+            self.reranker = CrossEncoder(settings.RERANKER_MODEL_NAME, device="cpu", max_length=512)
         else:
             print("[RetrievalService] WARNING: Using non-clinical test/dev fallback cross-encoder (sentence_transformers unavailable).")
             class _DevFallbackCrossEncoder:
-                def predict(self, pairs, batch_size=8, max_length=512):
+                def predict(self, pairs, batch_size=8):
                     STOPWORDS = {"in", "a", "the", "and", "or", "of", "for", "to", "is", "are", "on", "with", "at", "by", "from", "what", "how", "discuss", "please", "can", "you", "tell", "me", "about"}
                     scores = []
                     for q, t in pairs:
@@ -293,7 +293,7 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
         
         # Step 3: Cross-Encoder Reranking (Optimized non-semantic sub-batching to eliminate padding overhead)
         pairs = [[query, self.chunks_by_id[cid]["text"]] for cid in candidate_cids]
-        raw_rerank_scores = self.reranker.predict(pairs, batch_size=8, max_length=512)
+        raw_rerank_scores = self.reranker.predict(pairs, batch_size=8)
         
         # Step 4: Overview Debiasing (0.85x) & Dual Anchor Fusion
         adjusted_scores = []
