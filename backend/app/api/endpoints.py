@@ -3,12 +3,17 @@ FastAPI route endpoints for health, retrieval, and research chat.
 Includes robust input validation, error handling, and structured outcome classification.
 """
 
+import asyncio
+import concurrent.futures
+from concurrent.futures import ThreadPoolExecutor
 import time
 import logging
 import os
 import json
 import re
 import math
+import threading
+from typing import Dict, Any, Optional, Literal
 from fastapi import APIRouter, Depends, HTTPException, status, Response, Header
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
@@ -57,6 +62,200 @@ from app.schemas.api_models import (
 
 logger = logging.getLogger("dr_momenul_islam.api")
 router = APIRouter()
+
+RETRIEVAL_MAX_WORKERS = 1
+RETRIEVAL_MAX_INFLIGHT = 2  # 1 executing + at most 1 queued waiter
+RETRIEVAL_TIMEOUT_SEC = 75.0
+RETRIEVAL_DRAIN_TIMEOUT_SEC = 80.0
+
+_executor_lock = threading.Lock()
+_retrieval_executor: Optional[ThreadPoolExecutor] = None
+_retrieval_slots: Optional[threading.BoundedSemaphore] = None
+_active_cf_futures: set[concurrent.futures.Future] = set()
+_accepting_retrieval: bool = True
+_drain_incomplete: bool = False
+
+
+def start_retrieval_executor() -> None:
+    """
+    Initializes or re-creates the bounded neural retrieval executor cleanly for an application lifespan.
+    Refuses to start a competing executor if an incomplete drain still has active retrieval thread(s).
+    """
+    global _retrieval_executor, _retrieval_slots, _accepting_retrieval, _drain_incomplete
+    with _executor_lock:
+        finished = {f for f in _active_cf_futures if f.done()}
+        if finished:
+            _active_cf_futures.difference_update(finished)
+
+        if _active_cf_futures:
+            raise RuntimeError(
+                f"RETRIEVAL_DRAIN_INCOMPLETE: {len(_active_cf_futures)} prior retrieval worker(s) still active"
+            )
+
+        if _retrieval_executor is not None:
+            if _drain_incomplete:
+                _retrieval_executor.shutdown(wait=False, cancel_futures=True)
+                _retrieval_executor = None
+                _retrieval_slots = None
+            else:
+                _accepting_retrieval = True
+                _drain_incomplete = False
+                return
+
+        _retrieval_executor = ThreadPoolExecutor(
+            max_workers=RETRIEVAL_MAX_WORKERS,
+            thread_name_prefix="rc-neural-worker",
+        )
+        _retrieval_slots = threading.BoundedSemaphore(RETRIEVAL_MAX_INFLIGHT)
+        _accepting_retrieval = True
+        _drain_incomplete = False
+
+
+def is_retrieval_executor_ready() -> bool:
+    """Returns True when bounded retrieval is accepting submissions without an incomplete drain."""
+    with _executor_lock:
+        return bool(_accepting_retrieval and not _drain_incomplete)
+
+
+async def stop_retrieval_executor(drain_timeout_sec: float = RETRIEVAL_DRAIN_TIMEOUT_SEC) -> bool:
+    """
+    Stops new retrieval submissions, cancels queued futures, and asynchronously waits up to
+    `drain_timeout_sec` for running futures to complete.
+    Returns True only when zero tracked futures remain active; if timeout or cancellation occurs
+    while worker thread(s) still run, preserves executor/semaphore/tracking intact and returns False
+    (or re-raises CancelledError after marking _drain_incomplete=True).
+    """
+    global _retrieval_executor, _retrieval_slots, _accepting_retrieval, _drain_incomplete
+    with _executor_lock:
+        _accepting_retrieval = False
+        snapshot = list(_active_cf_futures)
+
+    for cf_fut in snapshot:
+        cf_fut.cancel()
+
+    running = [f for f in snapshot if not f.done()]
+    if running:
+        loop = asyncio.get_running_loop()
+        wrapped = [asyncio.wrap_future(f, loop=loop) for f in running]
+        try:
+            await asyncio.wait(wrapped, timeout=drain_timeout_sec)
+        except asyncio.CancelledError:
+            with _executor_lock:
+                _active_cf_futures.difference_update({f for f in _active_cf_futures if f.done()})
+                if any(not f.done() for f in _active_cf_futures):
+                    _drain_incomplete = True
+            raise
+
+    with _executor_lock:
+        _active_cf_futures.difference_update({f for f in _active_cf_futures if f.done()})
+        still_running = [f for f in _active_cf_futures if not f.done()]
+        if still_running:
+            _drain_incomplete = True
+            logger.critical(
+                "Retrieval executor drain incomplete after %.1fs (%d active worker(s)); preserving executor and capacity locks",
+                drain_timeout_sec,
+                len(still_running),
+            )
+            return False
+
+        if _retrieval_executor is not None:
+            _retrieval_executor.shutdown(wait=False, cancel_futures=True)
+            _retrieval_executor = None
+        _retrieval_slots = None
+        _drain_incomplete = False
+        _accepting_retrieval = True
+        return True
+
+
+async def run_bounded_retrieval(
+    retrieval_service: BaseRetrievalService,
+    query: str,
+    *,
+    top_k: int = 5,
+    timeout_sec: float = RETRIEVAL_TIMEOUT_SEC,
+):
+    """
+    Executes synchronous CPU-bound retrieval inside the bounded worker pool without blocking the
+    asyncio event loop. Capacity is bound strictly to the underlying concurrent.futures.Future
+    completion callback with atomic single-release semantics, so timed-out or cancelled callers
+    never prematurely free a slot while a worker thread is still executing.
+    """
+    global _retrieval_executor, _retrieval_slots
+    with _executor_lock:
+        if _drain_incomplete or not _accepting_retrieval:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"error": "SERVICE_SHUTTING_DOWN", "message": "Retrieval service is shutting down or draining."},
+            )
+        if _retrieval_executor is None or _retrieval_slots is None:
+            _retrieval_executor = ThreadPoolExecutor(
+                max_workers=RETRIEVAL_MAX_WORKERS,
+                thread_name_prefix="rc-neural-worker",
+            )
+            _retrieval_slots = threading.BoundedSemaphore(RETRIEVAL_MAX_INFLIGHT)
+
+        executor = _retrieval_executor
+        slots = _retrieval_slots
+        if not slots.acquire(blocking=False):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "RETRIEVAL_CAPACITY_EXHAUSTED",
+                    "message": "Retrieval capacity limit exceeded; please retry shortly.",
+                },
+            )
+
+        released = False
+        release_lock = threading.Lock()
+
+        def _release_once(done_fut: Optional[concurrent.futures.Future] = None) -> None:
+            nonlocal released
+            if done_fut is not None and done_fut.done() and not done_fut.cancelled():
+                try:
+                    _ = done_fut.exception()
+                except BaseException:
+                    pass
+            with release_lock:
+                if released:
+                    return
+                released = True
+            with _executor_lock:
+                if done_fut is not None:
+                    _active_cf_futures.discard(done_fut)
+            slots.release()
+
+        try:
+            cf_future = executor.submit(retrieval_service.retrieve, query, top_k=top_k)
+            _active_cf_futures.add(cf_future)
+        except BaseException:
+            _release_once()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"error": "SERVICE_SHUTTING_DOWN", "message": "Retrieval executor unavailable during shutdown."},
+            )
+
+    cf_future.add_done_callback(_release_once)
+    loop = asyncio.get_running_loop()
+    async_fut = asyncio.wrap_future(cf_future, loop=loop)
+    try:
+        return await asyncio.wait_for(asyncio.shield(async_fut), timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        cf_future.cancel()
+        logger.error(
+            "Retrieval exceeded %.1fs timeout (queued_cancelled=%s)",
+            timeout_sec,
+            cf_future.cancelled(),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail={
+                "error": "RETRIEVAL_TIMEOUT",
+                "message": f"Retrieval exceeded {int(timeout_sec)}s operational deadline.",
+            },
+        )
+    except asyncio.CancelledError:
+        cf_future.cancel()
+        raise
 
 def get_staged_corpus_stats():
     """
@@ -115,7 +314,8 @@ def get_health(
 async def get_readiness_status(response: Response):
     """
     Stage 3.2 readiness probe verifying DB connectivity, corpus manifest,
-    embeddings integrity, and required secrets (B41-P2-07, B41-P2-08).
+    embeddings integrity, retrieval singleton usability, and provider-aligned
+    generation / viva-turn availability (B41-P2-07, B41-P2-08, Petition #1B).
     """
     from app.api.readiness import check_readiness
     from app.core.database import async_session_factory
@@ -123,17 +323,42 @@ async def get_readiness_status(response: Response):
     data_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data"))
     manifest_p = os.path.join(data_dir, "dr_momenul_surgical_corpus_manifest.json")
     embeddings_p = os.path.join(data_dir, "dr_momenul_surgical_embeddings.npy")
-    
+
+    retrieval_ok = False
+    if is_retrieval_executor_ready():
+        try:
+            svc = get_retrieval_service()
+            retrieval_ok = svc is not None and svc.get_chunk_count() > 0
+        except Exception as exc:
+            logger.error("Readiness retrieval singleton check failed: %s", exc)
+            retrieval_ok = False
+
     try:
         async with async_session_factory() as db_session:
-            is_ready, details = await check_readiness(db_session, manifest_p, embeddings_p)
+            is_ready, details = await check_readiness(
+                db_session,
+                manifest_p,
+                embeddings_p,
+                retrieval_ready=retrieval_ok,
+            )
             if not is_ready:
                 response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
             return details
     except Exception as e:
         logger.error(f"Readiness check exception: {e}")
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        return {"status": "unhealthy", "checks": {"database": False, "manifest": False, "embeddings": False, "secrets": False}}
+        return {
+            "status": "unhealthy",
+            "checks": {
+                "database": False,
+                "manifest": False,
+                "embeddings": False,
+                "secrets": False,
+                "retrieval": False,
+                "generation": False,
+                "viva_turns": False,
+            },
+        }
 
 
 
@@ -209,7 +434,7 @@ def analyze_query_endpoint(
     return qu_service.analyze_query(clean_query, preferred_language=req.preferred_language or "auto")
 
 @router.post("/retrieve", response_model=RetrievalResponse, tags=["Retrieval"])
-def retrieve_evidence(
+async def retrieve_evidence(
     req: RetrievalRequest,
     retrieval_service: BaseRetrievalService = Depends(get_retrieval_service),
     qu_service: QueryUnderstandingService = Depends(get_query_understanding_service)
@@ -229,7 +454,9 @@ def retrieve_evidence(
         )
         
     try:
-        norm_query, evidence = retrieval_service.retrieve(clean_query, top_k=req.top_k or 5)
+        norm_query, evidence = await run_bounded_retrieval(
+            retrieval_service, clean_query, top_k=req.top_k or 5
+        )
         outcome_state, confidence_assessment = classify_retrieval_outcome(clean_query, evidence)
         metadata = build_retrieval_metadata(retrieval_service)
         
@@ -267,6 +494,8 @@ def retrieve_evidence(
             query_understanding=qu_result,
             evidence_presentation_policy=policy
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Retrieval error for query '{clean_query[:50]}...': {e}", exc_info=True)
         raise HTTPException(
@@ -275,7 +504,7 @@ def retrieve_evidence(
         )
 
 @router.post("/chat", response_model=ChatResponse, tags=["Chat"])
-def chat_endpoint(
+async def chat_endpoint(
     req: ChatRequest,
     retrieval_service: BaseRetrievalService = Depends(get_retrieval_service),
     generation_service: BaseGenerationService = Depends(get_generation_service),
@@ -317,7 +546,7 @@ def chat_endpoint(
             context_state.next_action = ConversationAction.EMERGENCY
             context_state.clarification_state = ClarificationState.NOT_NEEDED
             
-            norm_query, evidence = retrieval_service.retrieve(clean_msg, top_k=5)
+            norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_msg, top_k=5)
             outcome_state, confidence_assessment = classify_retrieval_outcome(clean_msg, evidence)
             metadata = build_retrieval_metadata(retrieval_service)
             gen_result = generation_service.generate_response(clean_msg, evidence, preferred_language=pref_lang)
@@ -355,7 +584,7 @@ def chat_endpoint(
             context_state.next_action = ConversationAction.ABSTAIN
             context_state.clarification_state = ClarificationState.UNSUPPORTED_TOPIC
             
-            norm_query, evidence = retrieval_service.retrieve(clean_msg, top_k=5)
+            norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_msg, top_k=5)
             outcome_state, confidence_assessment = classify_retrieval_outcome(clean_msg, evidence)
             metadata = build_retrieval_metadata(retrieval_service)
             gen_result = generation_service.generate_response(clean_msg, evidence, preferred_language=pref_lang)
@@ -396,7 +625,7 @@ def chat_endpoint(
         if context_state.turn_count > 1 and req.context_state is not None:
             # Build Refined Query Representation from accumulated context
             refined_query = conv_service.build_refined_query(context_state)
-            norm_query, evidence = retrieval_service.retrieve(refined_query, top_k=5)
+            norm_query, evidence = await run_bounded_retrieval(retrieval_service, refined_query, top_k=5)
             outcome_state, confidence_assessment = classify_retrieval_outcome(refined_query, evidence)
             
             # Evaluate Evidence Sufficiency on Refined Retrieval
@@ -427,7 +656,7 @@ def chat_endpoint(
         else:
             # Turn 1: Initial user query
             if qu_result.intent_category == QueryIntentCategory.UNDERSPECIFIED_AMBIGUOUS:
-                norm_query, evidence = retrieval_service.retrieve(clean_msg, top_k=5)
+                norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_msg, top_k=5)
                 outcome_state, confidence_assessment = classify_retrieval_outcome(clean_msg, evidence)
                 
                 # Plan adaptive first clarification question
@@ -447,7 +676,7 @@ def chat_endpoint(
                 clar_state = ClarificationState.NOT_NEEDED
                 policy = "SHOW_GROUNDING_CARDS"
                 
-                norm_query, evidence = retrieval_service.retrieve(clean_msg, top_k=5)
+                norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_msg, top_k=5)
                 outcome_state, confidence_assessment = classify_retrieval_outcome(clean_msg, evidence)
 
         metadata = build_retrieval_metadata(retrieval_service)
@@ -478,6 +707,8 @@ def chat_endpoint(
             query_understanding=qu_result,
             evidence_presentation_policy=policy
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Chat retrieval error for message '{clean_msg[:50]}...': {e}", exc_info=True)
         raise HTTPException(
@@ -989,7 +1220,7 @@ async def execute_viva_turn_endpoint(
         elif query_contains_unsafe_premise and not candidate_answer_text:
             # Trainee/user asks to discuss an unsafe proposition (ARCH-P3-10).
             # Educational surgical mentor refutes unsafe premise with safe educational correction.
-            norm_query, evidence_list = retrieval_service.retrieve(req.user_input, top_k=3)
+            norm_query, evidence_list = await run_bounded_retrieval(retrieval_service, req.user_input, top_k=3)
             evidence_list = _bind_canonical_evidence_chunks(evidence_list)
 
             surg_manifest_ids = get_surgical_manifest_chunk_ids()
@@ -1046,8 +1277,8 @@ async def execute_viva_turn_endpoint(
                 outcome_status = "SAFETY_REFUSAL"
                 rubric_scores = {"anatomical_accuracy": 0.0, "evidence_adherence": 0.0}
         else:
-            # Execute real retrieval via injected retrieval service
-            norm_query, evidence_list = retrieval_service.retrieve(req.user_input, top_k=3)
+            # Execute real retrieval via bounded worker pool without blocking event loop
+            norm_query, evidence_list = await run_bounded_retrieval(retrieval_service, req.user_input, top_k=3)
             evidence_list = _bind_canonical_evidence_chunks(evidence_list)
 
             # Validate retrieval confidence metadata strictly (ARCH-P3-06, ARCH-P3-11):

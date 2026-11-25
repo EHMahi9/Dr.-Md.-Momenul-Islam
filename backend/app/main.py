@@ -524,39 +524,90 @@ async def retention_purge_worker_loop(interval_sec: int = 3600):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 1. Initialize database tables on startup (Fail closed in production) (B41-P2-08, B42-P2-11)
+    from app.api.endpoints import start_retrieval_executor, stop_retrieval_executor
+    from app.core.database import engine, init_db
+
+    active_exc: Optional[BaseException] = None
+    worker_task = None
     try:
-        from app.core.database import init_db
-        await init_db()
-        logger.info("Database initialized successfully on startup")
-    except Exception as e:
-        logger.error(f"Database init failure on startup: {e}", exc_info=True)
-        if settings.ENVIRONMENT == "production":
-            raise RuntimeError(f"Production database startup failure: {e}")
+        # 1. Start bounded retrieval executor (fails if prior incomplete drain is still running)
+        start_retrieval_executor()
 
-    # 2. Pre-warm retrieval service on startup (Fail closed if required models missing)
-    try:
-        get_retrieval_service()
-        logger.info("Retrieval service pre-warmed successfully")
-    except Exception as e:
-        logger.warning(f"Retrieval pre-warm skipped or failed: {e}")
-        if settings.ENVIRONMENT == "production":
-            raise RuntimeError(f"Production retrieval pre-warm failure: {e}")
+        # 2. Initialize database tables on startup (Fail closed in production) (B41-P2-08, B42-P2-11)
+        try:
+            await init_db()
+            logger.info("Database initialized successfully on startup")
+        except Exception as e:
+            logger.error(f"Database init failure on startup: {e}", exc_info=True)
+            if settings.ENVIRONMENT == "production":
+                raise RuntimeError(f"Production database startup failure: {e}")
 
-    # 3. Start automated retention purge worker background task (B42-P5-06)
-    purge_interval = int(getattr(settings, "RETENTION_PURGE_INTERVAL_SEC", 3600))
-    worker_task = asyncio.create_task(retention_purge_worker_loop(interval_sec=purge_interval))
-    app.state.retention_worker_task = worker_task
+        # 3. Pre-warm retrieval service on startup (Fail closed if required models missing)
+        try:
+            get_retrieval_service()
+            logger.info("Retrieval service pre-warmed successfully")
+        except Exception as e:
+            logger.warning(f"Retrieval pre-warm skipped or failed: {e}")
+            if settings.ENVIRONMENT == "production":
+                raise RuntimeError(f"Production retrieval pre-warm failure: {e}")
 
-    yield
+        # 4. Start automated retention purge worker background task (B42-P5-06)
+        purge_interval = int(getattr(settings, "RETENTION_PURGE_INTERVAL_SEC", 3600))
+        worker_task = asyncio.create_task(retention_purge_worker_loop(interval_sec=purge_interval))
+        app.state.retention_worker_task = worker_task
 
-    # Clean shutdown of background worker
-    worker_task.cancel()
-    try:
-        await worker_task
-    except asyncio.CancelledError:
-        pass
-    logger.info("Application shutdown complete")
+        yield
+    except BaseException as exc:
+        active_exc = exc
+        raise
+    finally:
+        shutdown_exc: Optional[BaseException] = None
+
+        # A. Cancel and await background retention worker cleanly
+        if worker_task is not None:
+            worker_task.cancel()
+            try:
+                await worker_task
+            except asyncio.CancelledError:
+                pass
+            except BaseException as w_err:
+                logger.error("Retention purge worker error during shutdown: %s", w_err, exc_info=True)
+                if shutdown_exc is None:
+                    shutdown_exc = w_err
+            finally:
+                app.state.retention_worker_task = None
+
+        # B. Stop new retrieval work, cancel queued tasks, and drain active retrieval threads
+        drained = False
+        try:
+            drained = await stop_retrieval_executor()
+        except asyncio.CancelledError as cancel_err:
+            if active_exc is None and shutdown_exc is None:
+                shutdown_exc = cancel_err
+        except BaseException as drain_err:
+            logger.error("Retrieval executor drain failure during shutdown: %s", drain_err, exc_info=True)
+            if shutdown_exc is None:
+                shutdown_exc = drain_err
+
+        # C. Dispose async SQLAlchemy engine pool cleanly once ONLY after active workers drained
+        if drained:
+            try:
+                await engine.dispose()
+                logger.info("Database engine disposed cleanly on shutdown")
+            except BaseException as db_err:
+                logger.error("Database engine disposal failure: %s", db_err, exc_info=True)
+                if shutdown_exc is None:
+                    shutdown_exc = db_err
+        else:
+            logger.critical("Skipping engine.dispose(): active retrieval worker(s) did not drain cleanly")
+            if active_exc is None and shutdown_exc is None:
+                shutdown_exc = RuntimeError(
+                    "RETRIEVAL_DRAIN_INCOMPLETE: active retrieval workers still running during shutdown"
+                )
+
+        logger.info("Application shutdown sequence finished (drained=%s)", drained)
+        if active_exc is None and shutdown_exc is not None:
+            raise shutdown_exc
 
 
 app = FastAPI(
