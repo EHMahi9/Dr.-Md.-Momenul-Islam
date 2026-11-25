@@ -34,6 +34,7 @@ try:
     )
     from app.services.safety_guard import evaluate_request_intent, RequestIntent
     from app.services.output_validator import validate_generated_output, WITHHELD_CONTENT_PLACEHOLDER
+    from app.api.endpoints import start_retrieval_executor, stop_retrieval_executor
     from app.api.readiness import (
         check_readiness, FROZEN_MANIFEST_SHA256, FROZEN_EMBEDDINGS_SHA256
     )
@@ -57,6 +58,7 @@ except ImportError:
     )
     from backend.app.services.safety_guard import evaluate_request_intent, RequestIntent
     from backend.app.services.output_validator import validate_generated_output, WITHHELD_CONTENT_PLACEHOLDER
+    from backend.app.api.endpoints import start_retrieval_executor, stop_retrieval_executor
     from backend.app.api.readiness import (
         check_readiness, FROZEN_MANIFEST_SHA256, FROZEN_EMBEDDINGS_SHA256
     )
@@ -81,6 +83,17 @@ async def async_db(db_context):
     session_factory, _ = db_context
     async with session_factory() as session:
         yield session
+
+
+@pytest_asyncio.fixture
+async def retrieval_executor_scope():
+    """Explicitly initializes bounded retrieval for non-lifespan ASGITransport tests and verifies clean drain."""
+    start_retrieval_executor()
+    try:
+        yield
+    finally:
+        drained = await stop_retrieval_executor()
+        assert drained is True, "Retrieval executor failed to drain cleanly after test"
 
 # ==============================================================================
 # SCENARIO 1: ACTUAL CONCURRENT IDEMPOTENCY CLAIM RACE (B41-P3-01)
@@ -798,7 +811,7 @@ async def test_sqlite_foreign_key_enforcement(async_db):
 # SCENARIO 15: ROUTE-LEVEL INTEGRATION & AUTHENTICATED REPLAY (B41-P2-02, B41-P2-08, B42-P5-03, B42-P5-07)
 # ==============================================================================
 @pytest.mark.asyncio
-async def test_route_level_readiness_and_authenticated_replay():
+async def test_route_level_readiness_and_authenticated_replay(retrieval_executor_scope):
     """
     Tests FastAPI routes:
     1. GET /api/v1/ready probe returns deterministic 200 OK with all checks True (B42-P5-07).
@@ -1144,7 +1157,7 @@ def test_route_level_authentication_and_authorization_negatives():
 # SCENARIO 17: REAL PIPELINE EXECUTION & FAIL-CLOSED VALIDATION (B42-P5-04)
 # ==============================================================================
 @pytest.mark.asyncio
-async def test_viva_route_real_pipeline_and_validation_fail_closed():
+async def test_viva_route_real_pipeline_and_validation_fail_closed(retrieval_executor_scope):
     """
     Verifies that the viva turn route:
     1. Executes real frozen corpus retrieval and dynamic scoring on valid surgical queries.
@@ -1354,7 +1367,7 @@ async def test_retention_purge_worker_background_execution(async_db):
 # SCENARIO 19: CONCURRENT DUPLICATE RESUME RACE CONDITION (ARCH-P3-04)
 # ==============================================================================
 @pytest.mark.asyncio
-async def test_concurrent_duplicate_resume_race():
+async def test_concurrent_duplicate_resume_race(retrieval_executor_scope):
     """
     Verifies that when two concurrent resume requests arrive with the exact same
     expected_version for a session in PAUSED_SAFETY_HOLD:
@@ -1640,7 +1653,7 @@ def test_legacy_output_validator_mandatory_citations_and_drain_safety():
 # SCENARIO 22: EXPIRED SESSION ATOMIC TERMINAL TIMEOUT & IDEMPOTENCY (ARCH-P3-08)
 # ==============================================================================
 @pytest.mark.asyncio
-async def test_expired_session_atomic_terminal_timeout():
+async def test_expired_session_atomic_terminal_timeout(retrieval_executor_scope):
     """
     Verifies that when a turn request arrives for an expired session:
     1. advance_turn_atomic raises SessionTimeoutError without committing helper transaction.
@@ -1729,7 +1742,7 @@ async def test_expired_session_atomic_terminal_timeout():
 # SCENARIO 23: PRODUCTION GUARDS & RETRIEVAL CONFIDENCE HARDENING (ARCH-P3-06, ARCH-P3-11)
 # ==============================================================================
 @pytest.mark.asyncio
-async def test_production_environment_guards_and_confidence_validation():
+async def test_production_environment_guards_and_confidence_validation(retrieval_executor_scope):
     """
     Verifies that:
     1. DeterministicVivaGenerationFixture strictly forbids instantiation in production (ARCH-P3-06).
@@ -1860,7 +1873,7 @@ async def test_production_environment_guards_and_confidence_validation():
 # SCENARIO 24: PART 2.3 RECONCILIATION HARDENING & INTEGRITY (B49-P2.3-01..08)
 # ==============================================================================
 @pytest.mark.asyncio
-async def test_stage_3_2_b_4_9_hardening_and_integrity():
+async def test_stage_3_2_b_4_9_hardening_and_integrity(retrieval_executor_scope):
     """
     Verifies the complete B.4.9 Part 2.3 architectural hardening suite:
     1. B49-P2.3-01: Dynamic manifest chunk loading strictly loads authoritative text
@@ -2126,7 +2139,7 @@ async def test_stage_3_2_b_4_9_hardening_and_integrity():
 # SCENARIO 24: ENDPOINT-LEVEL CANONICAL BINDING & AMBIGUITY STRIPPING (ARCH-P3-07)
 # ==============================================================================
 @pytest.mark.asyncio
-async def test_endpoint_level_canonical_content_binding_and_ambiguous_id_exclusion():
+async def test_endpoint_level_canonical_content_binding_and_ambiguous_id_exclusion(retrieval_executor_scope):
     """
     Architect Package 3.6 Item 5 Verification:
     Executes live endpoint turn invocation via httpx.AsyncClient with:
@@ -2423,7 +2436,7 @@ async def test_partial_session_failure_teardown_isolation():
 # SCENARIO 26: APPLICATION SESSION-CREATION ENDPOINT FAILURE-PATH ISOLATION (ARCH-P3-02, B42-P5-03)
 # ==============================================================================
 @pytest.mark.asyncio
-async def test_application_session_creation_endpoint_failure_path_isolation(monkeypatch):
+async def test_application_session_creation_endpoint_failure_path_isolation(monkeypatch, retrieval_executor_scope):
     """
     Comprehensive End-to-End Session Creation Endpoint Failure-Path & Same-Candidate Concurrency Test:
     1. Exercises POST /api/v1/sessions with explicit X-Idempotency-Key & X-Nonce headers.
@@ -2920,7 +2933,7 @@ def test_corpus_cache_negative_overlap_immutability_and_corruption(monkeypatch, 
 # SCENARIO 29: SHARED RETRIEVAL PREFIX VALIDATION & MALFORMED ID EXCLUSION (3.13-R1..R3)
 # ==============================================================================
 @pytest.mark.asyncio
-async def test_shared_retrieval_prefix_classification_and_malformed_exclusion():
+async def test_shared_retrieval_prefix_classification_and_malformed_exclusion(retrieval_executor_scope):
     """
     Verifies _bind_canonical_evidence_chunks and full execute_viva_turn_endpoint across both
     retrieval branches accept valid DOC-MMI-* (surgical) and DOC-NHS-* (nhs) records while
@@ -3529,7 +3542,7 @@ async def test_package_4_sliding_window_rate_limiting_proxy_and_failure():
 # SCENARIO 31: PACKAGE 5 — SESSION LIFECYCLE, TRANSACTION BOUNDARIES, OWNERSHIP, NONCES & FENCED LEASES
 # ==============================================================================
 @pytest.mark.asyncio
-async def test_package_5_transaction_boundaries_and_ownership_enforcement():
+async def test_package_5_transaction_boundaries_and_ownership_enforcement(retrieval_executor_scope):
     """
     Verifies Stage 3.2-B.4.20 Package 5 Pillars 1, 2 & 6:
     - Service-layer in-transaction candidate_id ownership checks across all session/turn mutations.
@@ -3735,7 +3748,7 @@ async def test_package_5_transaction_boundaries_and_ownership_enforcement():
 
 
 @pytest.mark.asyncio
-async def test_package_5_nonce_lifecycle_replay_prevention_and_cleanup(tmp_path):
+async def test_package_5_nonce_lifecycle_replay_prevention_and_cleanup(tmp_path, retrieval_executor_scope):
     """
     Verifies Stage 3.2-B.4.20 Package 5 Pillar 3:
     - Unpurged expired nonces STILL trigger NONCE_REPLAY_ATTACK (fail closed).
@@ -3859,7 +3872,7 @@ async def test_package_5_nonce_lifecycle_replay_prevention_and_cleanup(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_package_5_atomic_leases_abandoned_recovery_and_fencing(tmp_path):
+async def test_package_5_atomic_leases_abandoned_recovery_and_fencing(tmp_path, retrieval_executor_scope):
     """
     Verifies Stage 3.2-B.4.20 Package 5 Pillars 4, 5 & 6:
     - Expired lease cannot be finalized even if no new worker has reclaimed it yet (strict expiry fence).
@@ -4000,7 +4013,7 @@ async def test_package_5_atomic_leases_abandoned_recovery_and_fencing(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_package_5_r1_blockers_and_reconciliations(monkeypatch):
+async def test_package_5_r1_blockers_and_reconciliations(monkeypatch, retrieval_executor_scope):
     """
     Verifies Stage 3.2-B.4.20 Package 5-R1 remediation findings P5-BLOCKER-01..04 and P5-R1..R6:
     - P5-BLOCKER-01 / P5-R6: Configured short (10s) and long (3600s) idle_ttl_sec persisted & enforced at exact boundary.
