@@ -163,7 +163,6 @@ async def stop_retrieval_executor(drain_timeout_sec: float = RETRIEVAL_DRAIN_TIM
             _retrieval_executor = None
         _retrieval_slots = None
         _drain_incomplete = False
-        _accepting_retrieval = True
         return True
 
 
