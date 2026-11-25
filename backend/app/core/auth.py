@@ -1,0 +1,324 @@
+"""
+Cryptographic Bearer Authentication & Candidate Principal Authorization.
+Implements HMAC-SHA256 signed bearer tokens with expiration enforcement,
+scope validation, candidate identity binding, and database state verification (B42-P3-01, B42-P5-03, B43-P2-01, B43-P2-02, B43-P3-01).
+"""
+
+import hmac
+import hashlib
+import base64
+import json
+import os
+import math
+from datetime import datetime, timezone
+from typing import Optional, Dict, Any, Annotated
+from fastapi import HTTPException, status, Header, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+
+try:
+    from app.models.schema import Candidate
+    from app.core.database import get_db
+    from app.core.config import is_production_environment
+except ImportError:
+    from backend.app.models.schema import Candidate
+    from backend.app.core.database import get_db
+    from backend.app.core.config import is_production_environment
+
+MIN_AUTH_SECRET_BYTES = 32
+_DEV_FALLBACK_AUTH_SECRET = "dev-only-viva-mentor-auth-secret-key-3.2-development-only-hmac-sha256"
+
+
+def _validate_secret_str(raw: Any, source_label: str) -> bytes:
+    """
+    Validates an authentication secret strictly on UTF-8 encoded byte length (>= 32 bytes).
+    Rejects non-strings, control characters, leading/trailing whitespace, empty strings, and
+    invalid UTF-8 sequences without ever exposing secret material in error messages.
+    """
+    if not isinstance(raw, str):
+        raise RuntimeError(
+            f"FATAL: {source_label} must be a non-empty string "
+            f"(minimum {MIN_AUTH_SECRET_BYTES} UTF-8 bytes; secret redacted)."
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw) or raw != raw.strip():
+        raise RuntimeError(
+            f"FATAL: {source_label} contains forbidden control or leading/trailing whitespace "
+            "characters (secret redacted)."
+        )
+    if not raw:
+        raise RuntimeError(
+            f"FATAL: {source_label} is empty; authentication fails closed "
+            f"(minimum {MIN_AUTH_SECRET_BYTES} UTF-8 bytes required)."
+        )
+    try:
+        secret_bytes = raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise RuntimeError(
+            f"FATAL: {source_label} is not valid UTF-8 encoding (secret redacted)."
+        ) from exc
+    if len(secret_bytes) < MIN_AUTH_SECRET_BYTES:
+        raise RuntimeError(
+            f"FATAL: {source_label} length ({len(secret_bytes)} bytes) is below minimum "
+            f"{MIN_AUTH_SECRET_BYTES} UTF-8 bytes required."
+        )
+    return secret_bytes
+
+
+def _resolve_and_validate_secret(secret: Optional[str] = None) -> bytes:
+    """
+    Resolves and strictly validates the HMAC secret key with deterministic precedence:
+    1. Explicit `secret` parameter (if not None): validated strictly; never falls back to env or dev key.
+    2. `VIVA_AUTH_SECRET` environment variable (if key exists in os.environ): validated strictly even if empty;
+       never silently falls back to `JWT_HMAC_SECRET` or dev key.
+    3. `JWT_HMAC_SECRET` environment variable (if key exists in os.environ): validated strictly;
+       never silently falls back to dev key.
+    4. Unconfigured environment: fails closed in production (`ENVIRONMENT=production|prod|live`);
+       returns isolated development-only fallback key in non-production when both env vars are absent.
+    """
+    if secret is not None:
+        return _validate_secret_str(secret, "Explicit HMAC auth secret")
+
+    if "VIVA_AUTH_SECRET" in os.environ:
+        return _validate_secret_str(os.environ["VIVA_AUTH_SECRET"], "VIVA_AUTH_SECRET")
+
+    if "JWT_HMAC_SECRET" in os.environ:
+        return _validate_secret_str(os.environ["JWT_HMAC_SECRET"], "JWT_HMAC_SECRET")
+
+    if is_production_environment():
+        raise RuntimeError(
+            "FATAL: VIVA_AUTH_SECRET or JWT_HMAC_SECRET must be configured with at least "
+            f"{MIN_AUTH_SECRET_BYTES} UTF-8 bytes in production mode."
+        )
+
+    return _DEV_FALLBACK_AUTH_SECRET.encode("utf-8")
+
+def get_auth_secret() -> str:
+    """Public accessor returning string representation of resolved secret."""
+    return _resolve_and_validate_secret().decode("utf-8")
+
+def b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("utf-8").rstrip("=")
+
+def b64url_decode(data: str) -> bytes:
+    padded = data + "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(padded.encode("utf-8"))
+
+def create_candidate_token(
+    candidate_id: str,
+    exp_sec: int = 3600,
+    secret: Optional[str] = None,
+    scope: str = "viva_candidate"
+) -> str:
+    """Creates an HMAC-SHA256 signed bearer token bound to a candidate principal."""
+    if isinstance(exp_sec, bool) or not isinstance(exp_sec, int) or not (0 < exp_sec <= 86400 * 7):
+        raise ValueError(f"exp_sec must be an integer between 1 and 604800 (7 days), got {exp_sec}")
+    sec = _resolve_and_validate_secret(secret)
+    now = int(datetime.now(timezone.utc).timestamp())
+    header_bytes = json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8")
+    payload_bytes = json.dumps({
+        "sub": candidate_id,
+        "iat": now,
+        "exp": now + exp_sec,
+        "scope": scope
+    }, separators=(",", ":")).encode("utf-8")
+
+    h_b64 = b64url_encode(header_bytes)
+    p_b64 = b64url_encode(payload_bytes)
+    signing_input = f"{h_b64}.{p_b64}".encode("utf-8")
+    sig = hmac.new(sec, signing_input, hashlib.sha256).digest()
+    sig_b64 = b64url_encode(sig)
+    return f"{h_b64}.{p_b64}.{sig_b64}"
+
+def verify_candidate_token(
+    token: str,
+    secret: Optional[str] = None,
+    required_scope: Optional[str] = "viva_candidate"
+) -> Dict[str, Any]:
+    """
+    Cryptographically verifies HMAC-SHA256 signature, expiration, and scope of bearer token.
+    Raises HTTPException(401) on malformed, expired, or invalid signatures.
+    Raises HTTPException(403) on scope mismatches (B43-P2-02).
+    """
+    if not token or not isinstance(token, str):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid token string"
+        )
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Malformed bearer token structure"
+        )
+    h_b64, p_b64, sig_b64 = parts
+    sec = _resolve_and_validate_secret(secret)
+    signing_input = f"{h_b64}.{p_b64}".encode("utf-8")
+    expected_sig = hmac.new(sec, signing_input, hashlib.sha256).digest()
+    expected_sig_b64 = b64url_encode(expected_sig)
+
+    try:
+        sig_bytes = sig_b64.encode("ascii")
+        expected_sig_bytes = expected_sig_b64.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Malformed bearer token signature encoding"
+        ) from exc
+
+    if not hmac.compare_digest(sig_bytes, expected_sig_bytes):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token cryptographic signature"
+        )
+
+    try:
+        header = json.loads(b64url_decode(h_b64).decode("utf-8"))
+        if not isinstance(header, dict) or header.get("alg") != "HS256" or header.get("typ") != "JWT":
+            raise ValueError("Invalid JWT header format or algorithm")
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token header structure"
+        )
+
+    try:
+        payload = json.loads(b64url_decode(p_b64).decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("Payload must be a JSON dictionary")
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token payload encoding"
+        )
+
+    now = int(datetime.now(timezone.utc).timestamp())
+    exp = payload.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token expiration timestamp format"
+        )
+    try:
+        if not (0 < exp < 253402300799):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token expiration timestamp out of valid bounds"
+            )
+        if isinstance(exp, float) and not math.isfinite(exp):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid token expiration timestamp format"
+            )
+    except (OverflowError, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token expiration timestamp overflow or invalid"
+        )
+    if exp <= now:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Bearer token has expired"
+        )
+
+    iat = payload.get("iat")
+    if iat is None or isinstance(iat, bool) or not isinstance(iat, (int, float)):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid token issued-at timestamp format"
+        )
+    try:
+        if not (0 < iat < 253402300799):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token issued-at timestamp out of valid bounds"
+            )
+        if isinstance(iat, float) and not math.isfinite(iat):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing or invalid token issued-at timestamp format"
+            )
+    except (OverflowError, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token issued-at timestamp overflow or invalid"
+        )
+    if iat > now + 300:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token issued-at timestamp in future (clock skew)"
+        )
+    if exp < iat:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token expiration cannot precede issued-at timestamp"
+        )
+    # Maximum allowable token lifetime: 7 days (604800 seconds) (B43-P2-02)
+    if (exp - iat) > (86400 * 7):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token lifetime exceeds maximum allowable threshold (7 days)"
+        )
+
+    sub = payload.get("sub")
+    if not isinstance(sub, str) or not sub.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token missing required candidate subject"
+        )
+
+    # Scope validation (B43-P2-02)
+    if required_scope is not None:
+        token_scope = payload.get("scope")
+        if not isinstance(token_scope, str) or token_scope != required_scope:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Token scope '{token_scope}' does not match required scope '{required_scope}'"
+            )
+
+    return payload
+
+async def get_authenticated_candidate(
+    authorization: Annotated[Optional[str], Header(alias="Authorization")] = None,
+    db: AsyncSession = Depends(get_db)
+) -> Candidate:
+    """
+    FastAPI dependency extracting Bearer token from Authorization header,
+    verifying signature and scope, and confirming candidate exists and is ACTIVE
+    in database (B43-P3-01, ARCH-P3-02).
+    Secret is resolved internally via trusted server configuration.
+    Scope is strictly enforced as 'viva_candidate' internally.
+    Neither secret nor scope can be injected or manipulated via client parameters.
+    """
+    if not authorization:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authorization header is required"
+        )
+    parts = authorization.strip().split(" ")
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authorization header must follow Bearer <token> format"
+        )
+    token = parts[1].strip()
+    payload = verify_candidate_token(token, secret=None, required_scope="viva_candidate")
+    cand_id = payload["sub"]
+
+    stmt = select(Candidate).where(Candidate.id == cand_id)
+    res = await db.execute(stmt)
+    cand = res.scalar_one_or_none()
+    if cand is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authenticated candidate record not found in system"
+        )
+    if cand.status != "ACTIVE":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Candidate account is inactive (status: {cand.status})"
+        )
+    return cand
+
+# Canonical alias unifying candidate authentication dependency across B.4.11 and B.4.12
+get_current_active_candidate = get_authenticated_candidate
+

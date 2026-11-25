@@ -9,9 +9,13 @@ import json
 import os
 import re
 import numpy as np
-from sentence_transformers import SentenceTransformer, CrossEncoder
+try:
+    from sentence_transformers import SentenceTransformer, CrossEncoder
+except ImportError:
+    SentenceTransformer = None
+    CrossEncoder = None
 
-from app.core.config import settings
+from app.core.config import settings, is_production_environment
 from app.schemas.api_models import RetrievedEvidenceChunk
 
 # Track A Unicode-Safe Procedural Normalization (Frozen Candidate)
@@ -217,12 +221,46 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
         source_count = len(set(c["parent_source_id"] for c in self.chunks))
         print(f"[RetrievalService] Loaded {len(self.chunks)} corpus chunks across {source_count} NHS documents.")
         
-        # 2. Load Neural Models on CPU
-        print(f"[RetrievalService] Loading dense model: {settings.DENSE_MODEL_NAME}...")
-        self.dense_model = SentenceTransformer(settings.DENSE_MODEL_NAME, device="cpu")
-        
-        print(f"[RetrievalService] Loading cross-encoder: {settings.RERANKER_MODEL_NAME}...")
-        self.reranker = CrossEncoder(settings.RERANKER_MODEL_NAME, device="cpu")
+        # 2. Load Neural Models on CPU (fail closed in production; test/dev fallback otherwise)
+        if (SentenceTransformer is None or CrossEncoder is None) and is_production_environment():
+            raise RuntimeError(
+                "CRITICAL: Required neural retrieval dependencies (sentence_transformers) "
+                "are unavailable in production environment; refusing silent downgrade."
+            )
+
+        if SentenceTransformer is not None:
+            print(f"[RetrievalService] Loading dense model: {settings.DENSE_MODEL_NAME}...")
+            self.dense_model = SentenceTransformer(settings.DENSE_MODEL_NAME, device="cpu")
+        else:
+            print("[RetrievalService] WARNING: Using non-clinical test/dev fallback dense encoder (sentence_transformers unavailable).")
+            class _DevFallbackDenseModel:
+                def encode(self, texts, normalize_embeddings=True):
+                    import hashlib
+                    embs = []
+                    for t in texts:
+                        h = hashlib.sha256(t.encode("utf-8")).digest()
+                        vec = np.frombuffer(h * 12, dtype=np.uint8)[:384].astype(np.float32)
+                        norm = np.linalg.norm(vec) or 1.0
+                        embs.append(vec / norm)
+                    return np.array(embs, dtype=np.float32)
+            self.dense_model = _DevFallbackDenseModel()
+
+        if CrossEncoder is not None:
+            print(f"[RetrievalService] Loading cross-encoder: {settings.RERANKER_MODEL_NAME}...")
+            self.reranker = CrossEncoder(settings.RERANKER_MODEL_NAME, device="cpu")
+        else:
+            print("[RetrievalService] WARNING: Using non-clinical test/dev fallback cross-encoder (sentence_transformers unavailable).")
+            class _DevFallbackCrossEncoder:
+                def predict(self, pairs, batch_size=8, max_length=512):
+                    STOPWORDS = {"in", "a", "the", "and", "or", "of", "for", "to", "is", "are", "on", "with", "at", "by", "from", "what", "how", "discuss", "please", "can", "you", "tell", "me", "about"}
+                    scores = []
+                    for q, t in pairs:
+                        q_words = {w for w in re.findall(r"\w+", q.lower()) if w not in STOPWORDS and len(w) > 2}
+                        t_words = {w for w in re.findall(r"\w+", t.lower()) if w not in STOPWORDS and len(w) > 2}
+                        overlap = len(q_words & t_words) / max(1, len(q_words)) if q_words else 0.0
+                        scores.append(float(overlap))
+                    return scores
+            self.reranker = _DevFallbackCrossEncoder()
         
         # 3. Pre-encode Passages
         print("[RetrievalService] Pre-encoding corpus passages...")
