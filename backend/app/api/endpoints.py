@@ -830,7 +830,7 @@ async def execute_viva_turn_endpoint(
         await check_and_register_nonce_in_tx(db, authenticated_candidate_id, clean_nonce)
         lease_status, cached_resp, epoch, owner_token, rec_id = await acquire_or_query_lease_in_tx(
             db, authenticated_candidate_id, f"/api/v1/sessions/{session_id}/turns", "POST",
-            clean_idem_key, req_payload
+            clean_idem_key, req_payload, lease_duration_sec=120
         )
 
         # 3. Completed replay path with candidate authorization and HTTP status restoration (ARCH-P3-08)

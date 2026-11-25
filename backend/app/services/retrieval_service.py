@@ -330,7 +330,7 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
                 source_title=clean_title,
                 source_url=c_info["requested_url"],
                 text=c_info["text"],
-                rerank_score=round(float(adjusted_scores[i]), 4),
+                rerank_score=round(min(1.0, max(0.0, float(adjusted_scores[i]))), 4),
                 raw_dense_score=round(float(candidate_dense_scores[i]), 4),
                 lexical_overlap=round(float(token_overlaps[i]), 4)
             ))
