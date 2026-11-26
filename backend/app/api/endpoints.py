@@ -16,9 +16,19 @@ import threading
 from typing import Dict, Any, Optional, Literal
 from fastapi import APIRouter, Depends, HTTPException, status, Response, Header
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.core.config import settings
-from app.core.database import get_db
+from app.core.config import (
+    resolve_effective_generation_config,
+    settings,
+    validate_b1_transaction_generation_policy,
+)
+from app.core.database import (
+    build_pg_timeout_http_exception,
+    classify_pg_timeout_exception,
+    get_db,
+    safe_rollback_and_invalidate,
+)
 from app.core.auth import get_authenticated_candidate
+from app.services.llm_provider import OpenAICompatibleProvider
 from app.models.schema import Candidate
 from app.schemas.api_models import (
     HealthResponse,
@@ -526,6 +536,8 @@ async def chat_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Message exceeds maximum limit of 1000 characters."
         )
+
+    await _enforce_b1_generation_policy(generation_service, route_name="POST /api/v1/chat")
         
     try:
         pref_lang = req.preferred_language or "auto"
@@ -752,6 +764,59 @@ def _validate_optional_header_token(
     return value
 
 
+async def _enforce_b1_generation_policy(
+    generation_service: Any,
+    *,
+    db: Optional[AsyncSession] = None,
+    route_name: str,
+) -> None:
+    """Rejects external multi-retry LLM execution under Option B1 before retrieval or TX retention."""
+    try:
+        validate_b1_transaction_generation_policy()
+    except RuntimeError:
+        if db is not None:
+            await safe_rollback_and_invalidate(db)
+        logger.warning("Blocked external LLM generation under Option B1 on %s", route_name)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error": "B1_EXTERNAL_GENERATION_DISABLED",
+                "message": "External multi-retry LLM generation is disabled under Option B1 pending Option B2 transaction split.",
+            },
+        )
+
+    provider_obj = getattr(generation_service, "provider", None)
+    gen_enabled, _, _, _ = resolve_effective_generation_config()
+    svc_enabled = bool(getattr(generation_service, "is_generation_enabled", lambda: False)())
+    if isinstance(provider_obj, OpenAICompatibleProvider) and (gen_enabled or svc_enabled):
+        if db is not None:
+            await safe_rollback_and_invalidate(db)
+        logger.warning("Blocked OpenAICompatibleProvider execution under Option B1 on %s", route_name)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error": "B1_EXTERNAL_GENERATION_DISABLED",
+                "message": "External multi-retry LLM generation is disabled under Option B1 pending Option B2 transaction split.",
+            },
+        )
+
+
+async def _handle_viva_db_exception(
+    db: AsyncSession,
+    exc: BaseException,
+    *,
+    route_name: str,
+) -> None:
+    """
+    If exc represents a B1 PostgreSQL timeout/contention (55P03/57014/25P03), rolls back
+    and invalidates when needed, logs safe SQLSTATE metadata, and raises mapped HTTPException.
+    """
+    classified = classify_pg_timeout_exception(exc)
+    if classified is not None:
+        await safe_rollback_and_invalidate(db, exc)
+        raise build_pg_timeout_http_exception(classified, route_name=route_name) from None
+
+
 class SessionCreateRequest(BaseModel):
     process_generation_id: str
     idle_ttl_sec: int = Field(default=900, ge=1, le=7200)
@@ -910,7 +975,8 @@ async def create_viva_session_endpoint(
             else status.HTTP_409_CONFLICT
         )
         raise HTTPException(status_code=err_status, detail={"error": ice.code, "message": ice.message})
-    except BaseException:
+    except BaseException as exc:
+        await _handle_viva_db_exception(db, exc, route_name="POST /api/v1/sessions")
         await db.rollback()
         raise
 
@@ -962,7 +1028,8 @@ async def create_viva_session_endpoint(
             logger.error(f"Request-scoped compensating cleanup failed for candidate={cand_id} session={target_sid}: {cleanup_err}", exc_info=True)
             await db.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": ice.code, "message": ice.message})
-    except BaseException:
+    except BaseException as exc:
+        await _handle_viva_db_exception(db, exc, route_name="POST /api/v1/sessions")
         # Roll back the uncommitted endpoint transaction first; then run request-scoped
         # compensating cleanup in case an injected/internal path committed partial state.
         try:
@@ -1032,6 +1099,12 @@ async def execute_viva_turn_endpoint(
         error_code="INVALID_IDEMPOTENCY_KEY",
     )
 
+    # Option B1 fail-closed guard BEFORE acquiring session lock / nonce / lease
+    await _enforce_b1_generation_policy(
+        generation_service,
+        route_name="POST /api/v1/sessions/{session_id}/turns",
+    )
+
     try:
         # 1. Authorize session candidate ownership inside transaction with row lock
         stmt = (
@@ -1095,7 +1168,8 @@ async def execute_viva_turn_endpoint(
             else status.HTTP_409_CONFLICT
         )
         raise HTTPException(status_code=err_status, detail={"error": ice.code, "message": ice.message})
-    except BaseException:
+    except BaseException as exc:
+        await _handle_viva_db_exception(db, exc, route_name="POST /api/v1/sessions/{session_id}/turns")
         await db.rollback()
         raise
 
@@ -1155,7 +1229,10 @@ async def execute_viva_turn_endpoint(
         except IdempotencyConflictError as ice:
             await db.rollback()
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": ice.code, "message": ice.message})
-        except BaseException:
+        except BaseException as timeout_db_exc:
+            await _handle_viva_db_exception(
+                db, timeout_db_exc, route_name="POST /api/v1/sessions/{session_id}/turns"
+            )
             await db.rollback()
             raise
     except IdempotencyConflictError as ice:
@@ -1164,7 +1241,8 @@ async def execute_viva_turn_endpoint(
     except ValueError as e:
         await db.rollback()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except BaseException:
+    except BaseException as exc:
+        await _handle_viva_db_exception(db, exc, route_name="POST /api/v1/sessions/{session_id}/turns")
         await db.rollback()
         raise
 
@@ -1384,6 +1462,9 @@ async def execute_viva_turn_endpoint(
         await db.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except BaseException as pipeline_err:
+        await _handle_viva_db_exception(
+            db, pipeline_err, route_name="POST /api/v1/sessions/{session_id}/turns"
+        )
         await db.rollback()
         raise pipeline_err
 
@@ -1420,7 +1501,8 @@ async def resume_viva_session_endpoint(
     except ValueError as e:
         await db.rollback()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except BaseException:
+    except BaseException as exc:
+        await _handle_viva_db_exception(db, exc, route_name="POST /api/v1/sessions/{session_id}/resume")
         await db.rollback()
         raise
 

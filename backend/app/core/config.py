@@ -7,7 +7,7 @@ import hashlib
 import ipaddress
 import os
 import ssl
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple, Union
 from urllib.parse import urlsplit
 from pydantic import BaseModel
 
@@ -237,6 +237,17 @@ def validate_production_security_config(env: Optional[str] = None) -> SecurityCo
 
 
 DEFAULT_NONPROD_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
+
+# Stage 3.2-B.4.20 Remediation #1E-B (Option B1) Approved Timeout Budget
+DB_CONNECT_TIMEOUT_SEC: float = 10.0
+DB_POOL_TIMEOUT_SEC: int = 10
+DB_COMMAND_TIMEOUT_SEC: float = 15.0
+PG_STATEMENT_TIMEOUT_MS: int = 10_000
+PG_LOCK_TIMEOUT_MS: int = 5_000
+PG_IDLE_IN_TX_TIMEOUT_MS: int = 100_000
+B1_VIVA_IDEMPOTENCY_LEASE_SEC: int = 120
+B1_RETRIEVAL_TIMEOUT_SEC: float = 75.0
+B1_NON_EXTERNAL_LLM_PROVIDERS: FrozenSet[str] = frozenset({"", "disabled", "mock"})
 SUPPORTED_DB_SSL_MODES: Tuple[str, ...] = (
     "disable",
     "allow",
@@ -727,3 +738,59 @@ class AppSettings(BaseModel):
 
 
 settings = AppSettings()
+
+
+def resolve_effective_generation_config() -> Tuple[bool, str, int, int]:
+    """
+    Canonical live resolver for generation enablement, provider, HTTP timeout, and retries.
+    Reads current os.environ overrides with fallback to AppSettings.
+    """
+    raw_enabled = os.environ.get("GENERATION_ENABLED")
+    if raw_enabled is not None:
+        gen_enabled = raw_enabled.strip().lower() in ("true", "1", "yes")
+    else:
+        gen_enabled = bool(settings.GENERATION_ENABLED)
+
+    eff_provider = os.environ.get("LLM_PROVIDER", settings.LLM_PROVIDER).strip().lower()
+
+    try:
+        timeout_sec = int(os.environ.get("LLM_TIMEOUT_SECONDS", str(settings.LLM_TIMEOUT_SECONDS)))
+    except ValueError:
+        timeout_sec = int(settings.LLM_TIMEOUT_SECONDS)
+
+    try:
+        max_retries = int(os.environ.get("LLM_MAX_RETRIES", str(settings.LLM_MAX_RETRIES)))
+    except ValueError:
+        max_retries = int(settings.LLM_MAX_RETRIES)
+
+    return gen_enabled, eff_provider, timeout_sec, max_retries
+
+
+def is_external_llm_provider(provider_name: str) -> bool:
+    """Returns True when provider_name denotes an external HTTP/remote model provider."""
+    norm = (provider_name or "").strip().lower()
+    return norm not in B1_NON_EXTERNAL_LLM_PROVIDERS
+
+
+def validate_b1_transaction_generation_policy() -> None:
+    """
+    Enforces Stage 3.2 Option B1 transaction safety constraints:
+    - Idle-in-transaction window (100s) must bracket the 75s retrieval cutoff while staying strictly
+      below the 120s viva idempotency lease.
+    - External multi-retry LLM generation must remain disabled until Option B2 (short-TX split
+      with fenced finalization) lands.
+    """
+    if (
+        PG_IDLE_IN_TX_TIMEOUT_MS < int(B1_RETRIEVAL_TIMEOUT_SEC * 1000)
+        or PG_IDLE_IN_TX_TIMEOUT_MS >= B1_VIVA_IDEMPOTENCY_LEASE_SEC * 1000
+    ):
+        raise RuntimeError(
+            "B1_TIMEOUT_INVARIANT_ERROR: PG_IDLE_IN_TX_TIMEOUT_MS must sit between retrieval deadline and idempotency lease."
+        )
+
+    gen_enabled, eff_provider, _timeout_sec, _max_retries = resolve_effective_generation_config()
+    if gen_enabled and is_external_llm_provider(eff_provider):
+        raise RuntimeError(
+            "B1_EXTERNAL_GENERATION_FORBIDDEN: External LLM generation is disabled under Option B1 "
+            "(single transaction 100s idle-in-transaction / 120s lease ceiling); Option B2 transaction split required."
+        )

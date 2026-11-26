@@ -5,7 +5,12 @@ from typing import Tuple, Dict, Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings, is_production_environment
+from app.core.config import (
+    is_external_llm_provider,
+    is_production_environment,
+    resolve_effective_generation_config,
+    settings,
+)
 from app.services.llm_provider import create_llm_provider
 
 logger = logging.getLogger("dr_momenul_islam.readiness")
@@ -15,14 +20,8 @@ FROZEN_EMBEDDINGS_SHA256 = "BAB7702658BB5C87248B991659D987150A280BC944C2E5086378
 
 
 def _resolve_generation_flags() -> Tuple[bool, str]:
-    """Resolves live GENERATION_ENABLED and effective LLM_PROVIDER consistently with generation service."""
-    raw_enabled = os.environ.get("GENERATION_ENABLED")
-    if raw_enabled is not None:
-        gen_enabled = raw_enabled.strip().lower() in ("true", "1", "yes")
-    else:
-        gen_enabled = bool(settings.GENERATION_ENABLED)
-
-    eff_provider = os.environ.get("LLM_PROVIDER", settings.LLM_PROVIDER).strip().lower()
+    """Resolves live GENERATION_ENABLED and effective LLM_PROVIDER consistently with Option B1 config."""
+    gen_enabled, eff_provider, _timeout_sec, _max_retries = resolve_effective_generation_config()
     return gen_enabled, eff_provider
 
 
@@ -156,17 +155,17 @@ async def check_readiness(
         checks["viva_turns"] = False
         return False, {"status": "not_ready", "checks": checks}
 
-    if in_prod:
-        # Built-in OpenAICompatibleProvider retries (~93s worst-case) + 75s retrieval exceed the 120s viva lease;
-        # keep production generation/viva_turns not_ready until bounded external generation & lease coordination land.
+    if is_external_llm_provider(eff_provider):
+        # Built-in external multi-retry LLM path (~93s) + 75s retrieval exceeds 100s idle_in_transaction_session_timeout
+        # and the 120s viva lease; external generation remains disabled under Option B1 until Option B2 lands.
         logger.warning(
-            "Configured production provider '%s' has credentials present, but lacks hard <=40s bound inside 120s viva lease",
+            "Configured provider '%s' exceeds Option B1 single-transaction budget and requires Option B2 transaction split",
             eff_provider,
         )
         checks["generation"] = False
         checks["viva_turns"] = False
         if include_diagnostics:
-            checks["generation_diagnostic"] = "External HTTP provider retry latency is unbounded within 120s viva lease"
+            checks["generation_diagnostic"] = "External HTTP provider disabled under Option B1 transaction budget"
         return False, {"status": "not_ready", "checks": checks}
 
     checks["generation"] = True

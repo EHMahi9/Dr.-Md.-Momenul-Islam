@@ -1,6 +1,9 @@
+from dataclasses import dataclass
+import logging
 import os
 import re
 from typing import AsyncGenerator, Optional
+from fastapi import HTTPException
 from sqlalchemy import event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
@@ -8,7 +11,13 @@ from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, Asyn
 try:
     from app.models.schema import Base
     from app.core.config import (
+        DB_COMMAND_TIMEOUT_SEC,
+        DB_CONNECT_TIMEOUT_SEC,
+        DB_POOL_TIMEOUT_SEC,
         DatabaseConfigSnapshot,
+        PG_IDLE_IN_TX_TIMEOUT_MS,
+        PG_LOCK_TIMEOUT_MS,
+        PG_STATEMENT_TIMEOUT_MS,
         build_asyncpg_ssl_argument,
         compute_database_config_fingerprint,
         is_production_environment,
@@ -17,12 +26,20 @@ try:
 except ImportError:
     from backend.app.models.schema import Base
     from backend.app.core.config import (
+        DB_COMMAND_TIMEOUT_SEC,
+        DB_CONNECT_TIMEOUT_SEC,
+        DB_POOL_TIMEOUT_SEC,
         DatabaseConfigSnapshot,
+        PG_IDLE_IN_TX_TIMEOUT_MS,
+        PG_LOCK_TIMEOUT_MS,
+        PG_STATEMENT_TIMEOUT_MS,
         build_asyncpg_ssl_argument,
         compute_database_config_fingerprint,
         is_production_environment,
         resolve_database_config,
     )
+
+logger = logging.getLogger("dr_momenul_islam.db")
 
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
 RESOLVED_DB_CONFIG: DatabaseConfigSnapshot = resolve_database_config()
@@ -37,19 +54,157 @@ def configure_engine_options(url: str, *, db_config: Optional[DatabaseConfigSnap
         "pool_pre_ping": True
     }
     if cfg.dialect == "postgresql+asyncpg" or "postgresql" in url or "postgres" in url:
-        # Bounded connection pool tailored for Render Free tier limits (B41-P2-14)
+        # Bounded connection pool & Option B1 timeout policy tailored for Render PostgreSQL (B41-P2-14, #1E-B)
         opts["pool_size"] = int(os.getenv("DB_POOL_SIZE", "5"))
         opts["max_overflow"] = int(os.getenv("DB_MAX_OVERFLOW", "2"))
-        opts["pool_timeout"] = 30
+        opts["pool_timeout"] = DB_POOL_TIMEOUT_SEC
+        pg_connect_args = {
+            "timeout": DB_CONNECT_TIMEOUT_SEC,
+            "command_timeout": DB_COMMAND_TIMEOUT_SEC,
+            "server_settings": {
+                "statement_timeout": str(PG_STATEMENT_TIMEOUT_MS),
+                "lock_timeout": str(PG_LOCK_TIMEOUT_MS),
+                "idle_in_transaction_session_timeout": str(PG_IDLE_IN_TX_TIMEOUT_MS),
+            },
+        }
         ssl_arg = build_asyncpg_ssl_argument(cfg)
         if ssl_arg is not None:
-            opts["connect_args"] = {"ssl": ssl_arg}
+            pg_connect_args["ssl"] = ssl_arg
+        opts["connect_args"] = pg_connect_args
     elif ":memory:" in url or cfg.dialect == "sqlite+aiosqlite":
         from sqlalchemy.pool import StaticPool
         if ":memory:" in url:
             opts["poolclass"] = StaticPool
         opts["connect_args"] = {"check_same_thread": False}
     return opts
+
+
+@dataclass(frozen=True)
+class PgTimeoutClassification:
+    status_code: int
+    error_code: str
+    message: str
+    sqlstate: Optional[str]
+    retry_after: Optional[str] = None
+    invalidate_connection: bool = False
+
+
+def extract_pg_sqlstate(exc: BaseException) -> Optional[str]:
+    """Walks wrapped SQLAlchemy/asyncpg exceptions safely to extract a 5-char PostgreSQL SQLSTATE."""
+    visited = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        for attr in ("sqlstate", "pgcode"):
+            val = getattr(cur, attr, None)
+            if isinstance(val, str) and len(val) == 5:
+                return val
+        orig = getattr(cur, "orig", None)
+        if isinstance(orig, BaseException) and id(orig) not in visited:
+            cur = orig
+            continue
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return None
+
+
+def _has_closed_pg_tx_indicator(exc: BaseException) -> bool:
+    """
+    Detects PostgreSQL server-closed session terminations (including asyncpg 25P03
+    IdleInTransactionSessionTimeoutError, where asyncpg may close the connection asynchronously
+    so the subsequent statement observes InterfaceError('...underlying connection is closed')
+    with SQLAlchemy connection_invalidated=True).
+    """
+    visited = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        cls_name = type(cur).__name__
+        if cls_name in (
+            "IdleInTransactionSessionTimeoutError",
+            "ConnectionDoesNotExistError",
+            "ConnectionResetError",
+        ):
+            return True
+        if getattr(cur, "connection_invalidated", False) is True:
+            return True
+        msg = str(cur).lower()
+        if "underlying connection is closed" in msg or "connection was closed in the middle of operation" in msg or "idle-in-transaction timeout" in msg:
+            return True
+        orig = getattr(cur, "orig", None)
+        if isinstance(orig, BaseException) and id(orig) not in visited:
+            cur = orig
+            continue
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
+
+
+def classify_pg_timeout_exception(exc: BaseException) -> Optional[PgTimeoutClassification]:
+    """Maps PostgreSQL B1 lock/statement/idle-in-tx timeout failures to sanitized HTTP contracts."""
+    sqlstate = extract_pg_sqlstate(exc)
+    if sqlstate == "55P03":
+        return PgTimeoutClassification(
+            status_code=409,
+            error_code="SESSION_LOCK_CONTENTION",
+            message="Session is currently busy processing another request; please retry shortly.",
+            sqlstate="55P03",
+            retry_after=None,
+            invalidate_connection=False,
+        )
+    if sqlstate == "57014":
+        return PgTimeoutClassification(
+            status_code=504,
+            error_code="DATABASE_QUERY_TIMEOUT",
+            message="Database operation exceeded the allowed execution deadline.",
+            sqlstate="57014",
+            retry_after=None,
+            invalidate_connection=False,
+        )
+    if sqlstate == "25P03" or _has_closed_pg_tx_indicator(exc):
+        return PgTimeoutClassification(
+            status_code=503,
+            error_code="DATABASE_TRANSACTION_TIMEOUT",
+            message="Database transaction session expired and was terminated; please retry shortly.",
+            sqlstate=sqlstate or "25P03",
+            retry_after="5",
+            invalidate_connection=True,
+        )
+    return None
+
+
+async def safe_rollback_and_invalidate(db: AsyncSession, exc: Optional[BaseException] = None) -> None:
+    """Safely rolls back an AsyncSession and invalidates dead connections after 25P03/socket termination."""
+    try:
+        await db.rollback()
+    except Exception:
+        pass
+    if exc is not None:
+        classified = classify_pg_timeout_exception(exc)
+        if classified is not None and classified.invalidate_connection:
+            try:
+                await db.invalidate()
+            except Exception:
+                pass
+
+
+def build_pg_timeout_http_exception(
+    classified: PgTimeoutClassification,
+    *,
+    route_name: str,
+) -> HTTPException:
+    """Logs safe diagnostic metadata (no SQL/DSN/user payload) and builds sanitized HTTPException."""
+    logger.error(
+        "Database timeout/contention on %s (sqlstate=%s code=%s status=%d)",
+        route_name,
+        classified.sqlstate,
+        classified.error_code,
+        classified.status_code,
+    )
+    headers = {"Retry-After": classified.retry_after} if classified.retry_after else None
+    return HTTPException(
+        status_code=classified.status_code,
+        detail={"error": classified.error_code, "message": classified.message},
+        headers=headers,
+    )
 
 
 def get_database_tls_mode() -> Optional[str]:

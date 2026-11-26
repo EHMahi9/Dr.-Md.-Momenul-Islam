@@ -218,12 +218,28 @@ def _run_spawn_workers(target_fn, worker_args_list):
 
 @pytest.mark.asyncio
 async def test_pg_live_schema_constraints_and_engine_options(pg_db):
+    from app.core.config import (
+        DB_COMMAND_TIMEOUT_SEC,
+        DB_CONNECT_TIMEOUT_SEC,
+        DB_POOL_TIMEOUT_SEC,
+        PG_IDLE_IN_TX_TIMEOUT_MS,
+        PG_LOCK_TIMEOUT_MS,
+        PG_STATEMENT_TIMEOUT_MS,
+    )
+
     session_factory, engine, db_url = pg_db
     opts = configure_engine_options(db_url)
     assert opts["pool_pre_ping"] is True
     assert opts["pool_size"] >= 1
     assert opts["max_overflow"] >= 0
-    assert opts["pool_timeout"] == 30
+    assert opts["pool_timeout"] == DB_POOL_TIMEOUT_SEC
+    assert opts["connect_args"]["timeout"] == DB_CONNECT_TIMEOUT_SEC
+    assert opts["connect_args"]["command_timeout"] == DB_COMMAND_TIMEOUT_SEC
+    assert opts["connect_args"]["server_settings"] == {
+        "statement_timeout": str(PG_STATEMENT_TIMEOUT_MS),
+        "lock_timeout": str(PG_LOCK_TIMEOUT_MS),
+        "idle_in_transaction_session_timeout": str(PG_IDLE_IN_TX_TIMEOUT_MS),
+    }
 
     async with engine.connect() as conn:
         pg_version = (await conn.execute(text("SELECT version()"))).scalar_one()

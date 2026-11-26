@@ -14,6 +14,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.core.auth import verify_candidate_token
@@ -27,6 +28,7 @@ from app.core.config import (
     resolve_database_config,
     resolve_security_config,
     settings,
+    validate_b1_transaction_generation_policy,
     validate_production_database_config,
 )
 from app.api.endpoints import router as api_router
@@ -752,6 +754,8 @@ async def lifespan(app: FastAPI):
                 "DATABASE_CONFIG_DRIFT: Database or TLS configuration changed between app construction and startup."
             )
 
+        validate_b1_transaction_generation_policy()
+
         # 1. Start bounded retrieval executor (fails if prior incomplete drain is still running)
         start_retrieval_executor()
 
@@ -873,6 +877,31 @@ def create_app(
         ]
         logger.warning("Request validation error on %s (%d error(s))", request.url.path, len(errs))
         return JSONResponse(status_code=422, content={"detail": errs})
+
+    @app_instance.exception_handler(SQLAlchemyError)
+    async def sanitized_sqlalchemy_exception_handler(request: Request, exc: SQLAlchemyError):
+        from app.core.database import classify_pg_timeout_exception
+
+        classified = classify_pg_timeout_exception(exc)
+        if classified is not None:
+            logger.error(
+                "Database timeout/contention on %s (sqlstate=%s code=%s status=%d)",
+                request.url.path,
+                classified.sqlstate,
+                classified.error_code,
+                classified.status_code,
+            )
+            headers = {"Retry-After": classified.retry_after} if classified.retry_after else None
+            return JSONResponse(
+                status_code=classified.status_code,
+                content={"detail": {"error": classified.error_code, "message": classified.message}},
+                headers=headers,
+            )
+        logger.error("Unhandled database error on %s (%s)", request.url.path, type(exc).__name__)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "DATABASE_ERROR: An unexpected database error occurred."},
+        )
 
     @app_instance.exception_handler(Exception)
     async def sanitized_unhandled_exception_handler(request: Request, exc: Exception):

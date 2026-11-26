@@ -18,11 +18,21 @@ from sqlalchemy import select
 
 try:
     from app.models.schema import Candidate
-    from app.core.database import get_db
+    from app.core.database import (
+        build_pg_timeout_http_exception,
+        classify_pg_timeout_exception,
+        get_db,
+        safe_rollback_and_invalidate,
+    )
     from app.core.config import is_production_environment
 except ImportError:
     from backend.app.models.schema import Candidate
-    from backend.app.core.database import get_db
+    from backend.app.core.database import (
+        build_pg_timeout_http_exception,
+        classify_pg_timeout_exception,
+        get_db,
+        safe_rollback_and_invalidate,
+    )
     from backend.app.core.config import is_production_environment
 
 MIN_AUTH_SECRET_BYTES = 32
@@ -305,8 +315,16 @@ async def get_authenticated_candidate(
     cand_id = payload["sub"]
 
     stmt = select(Candidate).where(Candidate.id == cand_id)
-    res = await db.execute(stmt)
-    cand = res.scalar_one_or_none()
+    try:
+        res = await db.execute(stmt)
+        cand = res.scalar_one_or_none()
+    except Exception as exc:
+        classified = classify_pg_timeout_exception(exc)
+        if classified is not None:
+            await safe_rollback_and_invalidate(db, exc)
+            raise build_pg_timeout_http_exception(classified, route_name="auth.candidate_lookup") from None
+        await safe_rollback_and_invalidate(db)
+        raise
     if cand is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
