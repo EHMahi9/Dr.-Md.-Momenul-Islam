@@ -19,6 +19,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 from unittest.mock import patch
@@ -394,7 +395,7 @@ def test_canonical_default_and_sqlite_nonprod_preservation():
 
 
 def test_structured_url_normalization_preserves_encoded_creds_ports_and_ipv6():
-    raw_pg = "postgres://svc_user:p%40ss%3A123@[::1]:5433/clinical_db?sslmode=verify-full&channel_binding=prefer"
+    raw_pg = "postgres://svc_user:p%40ss%3A123@[::1]:5433/clinical_db?sslmode=verify-full&application_name=momenul_rc"
 
     with tempfile.TemporaryDirectory() as td:
         pki = create_ephemeral_pki(td)
@@ -406,7 +407,7 @@ def test_structured_url_normalization_preserves_encoded_creds_ports_and_ipv6():
         assert cfg.dialect == "postgresql+asyncpg"
         assert cfg.sslmode == "verify-full"
         assert "sslmode" not in cfg.normalized_url
-        assert "channel_binding" not in cfg.normalized_url
+        assert "application_name=momenul_rc" in cfg.normalized_url
         assert cfg.normalized_url.startswith("postgresql+asyncpg://svc_user:p%40ss%3A123@[::1]:5433/clinical_db")
         assert "svc_user" not in cfg.redacted_target
         assert "p%40ss" not in cfg.redacted_target
@@ -417,6 +418,42 @@ def test_structured_url_normalization_preserves_encoded_creds_ports_and_ipv6():
         assert ssl_ctx.verify_mode == ssl.CERT_REQUIRED
         assert ssl_ctx.check_hostname is True
         assert ssl_ctx.minimum_version == ssl.TLSVersion.TLSv1_2
+
+
+@pytest.mark.parametrize("cb_mode", ["disable", "prefer", "require"])
+def test_channel_binding_rejected_across_all_values_and_asyncpg_behavior_verified(cb_mode):
+    """
+    Pinned asyncpg does not implement libpq SCRAM channel_binding negotiation and forwards
+    unrecognized query parameters as server_settings GUCs (which PostgreSQL rejects or ignores).
+    All channel_binding query values therefore fail closed instead of being silently stripped.
+    """
+    import asyncpg.connect_utils as cu
+
+    _addrs, params = cu._parse_connect_dsn_and_args(
+        dsn=f"postgresql://u:pw@db.example.com:5432/app?channel_binding={cb_mode}",
+        host=None,
+        port=None,
+        user=None,
+        password=None,
+        passfile=None,
+        database=None,
+        ssl=None,
+        service=None,
+        servicefile=None,
+        direct_tls=None,
+        server_settings=None,
+        target_session_attrs=None,
+        krbsrvname=None,
+        gsslib=None,
+    )
+    assert (params.server_settings or {}).get("channel_binding") == cb_mode
+
+    for env_name in ("development", "production"):
+        with pytest.raises(ValueError, match="Unsupported database TLS query parameter 'channel_binding'"):
+            resolve_database_config(
+                env=env_name,
+                database_url=f"postgresql://u:pw_sentinel@db.example.com:5432/app?sslmode=verify-full&channel_binding={cb_mode}",
+            )
 
 
 @pytest.mark.parametrize(
@@ -435,6 +472,8 @@ def test_structured_url_normalization_preserves_encoded_creds_ports_and_ipv6():
         {"ENVIRONMENT": "production", "DATABASE_URL": "postgresql://u:secret@db.example.com:5432/app", "DB_SSL_MODE": "verify-ca"},
         {"ENVIRONMENT": "production", "DATABASE_URL": "postgresql://u:secret@db.example.com:5432/app", "DB_SSL_MODE": "disable"},
         {"ENVIRONMENT": "production", "DATABASE_URL": "postgresql://postgres@/postgres?host=/tmp/pgsock"},
+        {"ENVIRONMENT": "production", "DATABASE_URL": "postgresql://u:secret@db.example.com:5432/app?sslmode=verify-full&channel_binding=disable"},
+        {"ENVIRONMENT": "production", "DATABASE_URL": "postgresql://u:secret@db.example.com:5432/app?sslmode=verify-full&channel_binding=prefer"},
         {"ENVIRONMENT": "production", "DATABASE_URL": "postgresql://u:secret@db.example.com:5432/app?sslmode=verify-full&channel_binding=require"},
         {"ENVIRONMENT": "production", "DATABASE_URL": "postgresql://u:secret@db.example.com:5432/app?sslmode=verify-full&sslcert=/tmp/client.crt"},
     ],
@@ -497,27 +536,176 @@ def test_redaction_strips_database_urls_and_ca_paths():
 
 @pytest.mark.asyncio
 async def test_lifespan_fails_closed_on_database_config_drift():
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     with tempfile.TemporaryDirectory() as td:
         pki = create_ephemeral_pki(td)
-        pg_bin = find_pg_bin_dir()
-        base_env = {
+        env = os.environ.copy()
+        env.update({
             "ENVIRONMENT": "production",
             "CORS_ORIGINS": "https://drmomenul.vercel.app",
-            "DATABASE_URL": "postgresql://u:pw@db.example.com:5432/app",
+            "DATABASE_URL": "postgresql://u:pw_sentinel@db.example.com:5432/app",
             "DB_SSL_MODE": "verify-full",
             "DB_SSL_ROOT_CERT": pki["ca_crt"],
-        }
-        mutated_env = {
-            **base_env,
-            "DB_SSL_ROOT_CERT": pki["rogue_crt"],
-        }
-        with patch.dict(os.environ, base_env, clear=True):
-            test_app = create_app()
-        with patch.dict(os.environ, mutated_env, clear=True):
-            with pytest.raises(RuntimeError, match="DATABASE_CONFIG_DRIFT"):
-                async with test_app.router.lifespan_context(test_app):
-                    pass
-        assert pg_bin is None or isinstance(pg_bin, str)
+            "PYTHONPATH": backend_dir,
+        })
+        script = f"""
+import asyncio, os
+import app.core.database as db
+from app.main import create_app
+
+init_calls = []
+async def spy_init_db():
+    init_calls.append("called")
+db.init_db = spy_init_db
+
+app_obj = create_app()
+os.environ["DB_SSL_ROOT_CERT"] = {pki["rogue_crt"]!r}
+try:
+    async def run():
+        async with app_obj.router.lifespan_context(app_obj):
+            pass
+    asyncio.run(run())
+    raise AssertionError("Expected DATABASE_CONFIG_DRIFT")
+except RuntimeError as exc:
+    msg = str(exc)
+    assert "DATABASE_CONFIG_DRIFT" in msg, msg
+    assert "pw_sentinel" not in msg
+    assert {pki["ca_crt"]!r} not in msg
+    assert {pki["rogue_crt"]!r} not in msg
+    assert init_calls == [], f"init_db must not execute on drift: {{init_calls}}"
+    print("DRIFT_AFTER_CREATE_APP_OK")
+"""
+        proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=20)
+        assert proc.returncode == 0, f"stderr={proc.stderr} stdout={proc.stdout}"
+        assert "DRIFT_AFTER_CREATE_APP_OK" in proc.stdout
+
+
+def test_lifespan_fails_closed_when_env_changes_between_engine_and_create_app():
+    """
+    If DB env vars change AFTER database.py builds `engine` but BEFORE create_app() runs,
+    create_app() snapshots the mutated env yet lifespan() MUST still fail closed before init_db()
+    by comparing live config against the immutable engine-construction snapshot.
+    """
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    with tempfile.TemporaryDirectory() as td:
+        pki = create_ephemeral_pki(td)
+        env = os.environ.copy()
+        env.update({
+            "ENVIRONMENT": "production",
+            "CORS_ORIGINS": "https://drmomenul.vercel.app",
+            "DATABASE_URL": "postgresql://u:pw_sentinel@db1.example.com:5432/app",
+            "DB_SSL_MODE": "verify-full",
+            "DB_SSL_ROOT_CERT": pki["ca_crt"],
+            "PYTHONPATH": backend_dir,
+        })
+        script = f"""
+import asyncio, os
+import app.core.database as db
+from app.main import create_app
+
+init_calls = []
+async def spy_init_db():
+    init_calls.append("called")
+db.init_db = spy_init_db
+
+# Mutate DATABASE_URL *between* engine construction (above) and create_app() (below)
+os.environ["DATABASE_URL"] = "postgresql://u:pw_sentinel@db2.example.com:5432/app"
+app_obj = create_app()
+try:
+    async def run():
+        async with app_obj.router.lifespan_context(app_obj):
+            pass
+    asyncio.run(run())
+    raise AssertionError("Expected DATABASE_CONFIG_DRIFT")
+except RuntimeError as exc:
+    msg = str(exc)
+    assert "DATABASE_CONFIG_DRIFT" in msg, msg
+    assert "pw_sentinel" not in msg
+    assert "db2.example.com" not in msg
+    assert init_calls == [], f"init_db must not execute on engine/create_app drift: {{init_calls}}"
+    print("ENGINE_VS_CREATE_APP_DRIFT_OK")
+"""
+        proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=20)
+        assert proc.returncode == 0, f"stderr={proc.stderr} stdout={proc.stdout}"
+        assert "ENGINE_VS_CREATE_APP_DRIFT_OK" in proc.stdout
+
+
+def test_lifespan_fails_closed_on_in_place_ca_replacement_corruption_and_deletion():
+    """
+    Replacing, corrupting, or deleting the CA file at the exact same path after engine construction
+    must fail closed before init_db() without leaking the CA path or PEM contents.
+    """
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    with tempfile.TemporaryDirectory() as td:
+        pki = create_ephemeral_pki(td)
+        mutable_ca = pathlib.Path(td) / "active_root_ca.pem"
+        ca1_bytes = pathlib.Path(pki["ca_crt"]).read_bytes()
+        ca2_bytes = pathlib.Path(pki["rogue_crt"]).read_bytes()
+        assert ca1_bytes != ca2_bytes
+
+        scenarios = [
+            ("replace_before_create_app", "replace", True),
+            ("replace_after_create_app", "replace", False),
+            ("corrupt_before_create_app", "corrupt", True),
+            ("delete_before_create_app", "delete", True),
+        ]
+        for label, action, mutate_before_create_app in scenarios:
+            mutable_ca.write_bytes(ca1_bytes)
+            env = os.environ.copy()
+            env.update({
+                "ENVIRONMENT": "production",
+                "CORS_ORIGINS": "https://drmomenul.vercel.app",
+                "DATABASE_URL": "postgresql://u:pw_sentinel@db.example.com:5432/app",
+                "DB_SSL_MODE": "verify-full",
+                "DB_SSL_ROOT_CERT": str(mutable_ca),
+                "PYTHONPATH": backend_dir,
+            })
+            script = f"""
+import asyncio, pathlib
+import app.core.database as db
+from app.main import create_app
+
+init_calls = []
+async def spy_init_db():
+    init_calls.append("called")
+db.init_db = spy_init_db
+
+def mutate_ca():
+    p = pathlib.Path({str(mutable_ca)!r})
+    action = {action!r}
+    if action == "replace":
+        p.write_bytes({ca2_bytes!r})
+    elif action == "corrupt":
+        p.write_text("CORRUPTED_PEM_SENTINEL_DATA", encoding="utf-8")
+    elif action == "delete":
+        p.unlink()
+
+if {mutate_before_create_app!r}:
+    mutate_ca()
+app_obj = create_app()
+if not {mutate_before_create_app!r}:
+    mutate_ca()
+
+try:
+    async def run():
+        async with app_obj.router.lifespan_context(app_obj):
+            pass
+    asyncio.run(run())
+    raise AssertionError("Expected fail-closed startup failure on CA modification")
+except (RuntimeError, ValueError) as exc:
+    msg = str(exc)
+    assert str(pathlib.Path({str(mutable_ca)!r})) not in msg, f"CA path leaked in: {{msg}}"
+    assert "BEGIN CERTIFICATE" not in msg
+    assert "CORRUPTED_PEM_SENTINEL_DATA" not in msg
+    assert "pw_sentinel" not in msg
+    if {action!r} == "replace":
+        assert "DATABASE_CONFIG_DRIFT" in msg, msg
+    assert init_calls == [], f"init_db must not execute on CA change: {{init_calls}}"
+    print(f"CA_SCENARIO_OK:{{label}}")
+""".replace("{label}", label)
+            proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=20)
+            assert proc.returncode == 0, f"{label} failed: stderr={proc.stderr} stdout={proc.stdout}"
+            assert f"CA_SCENARIO_OK:{label}" in proc.stdout
 
 
 # ---------------------------------------------------------------------------

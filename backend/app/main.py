@@ -728,12 +728,12 @@ class SecurityHeadersMiddleware:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from app.api.endpoints import start_retrieval_executor, stop_retrieval_executor
-    from app.core.database import engine, init_db
+    from app.core.database import engine, init_db, verify_engine_database_config
 
     active_exc: Optional[BaseException] = None
     worker_task = None
     try:
-        # 0. Revalidate live security and database configurations against constructed app snapshot (fail closed on drift)
+        # 0. Revalidate live security and database configurations against immutable engine & app snapshots (fail closed on drift)
         live_sec = resolve_security_config()
         constructed_sec = getattr(app.state, "_constructed_security_config", None)
         if constructed_sec is not None and live_sec != constructed_sec:
@@ -742,16 +742,15 @@ async def lifespan(app: FastAPI):
             )
         is_prod = live_sec.is_production
 
+        live_db_cfg = validate_production_database_config() if is_prod else resolve_database_config()
+        verify_engine_database_config(live_db_cfg)
+
         live_db_fp = compute_database_env_fingerprint()
         constructed_db_fp = getattr(app.state, "_constructed_db_fingerprint", None)
         if constructed_db_fp is not None and live_db_fp != constructed_db_fp:
             raise RuntimeError(
                 "DATABASE_CONFIG_DRIFT: Database or TLS configuration changed between app construction and startup."
             )
-        if is_prod:
-            validate_production_database_config()
-        else:
-            resolve_database_config()
 
         # 1. Start bounded retrieval executor (fails if prior incomplete drain is still running)
         start_retrieval_executor()

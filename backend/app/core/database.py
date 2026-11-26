@@ -10,6 +10,7 @@ try:
     from app.core.config import (
         DatabaseConfigSnapshot,
         build_asyncpg_ssl_argument,
+        compute_database_config_fingerprint,
         is_production_environment,
         resolve_database_config,
     )
@@ -18,6 +19,7 @@ except ImportError:
     from backend.app.core.config import (
         DatabaseConfigSnapshot,
         build_asyncpg_ssl_argument,
+        compute_database_config_fingerprint,
         is_production_environment,
         resolve_database_config,
     )
@@ -69,6 +71,30 @@ engine = create_async_engine(
     **configure_engine_options(DATABASE_URL, db_config=RESOLVED_DB_CONFIG),
 )
 attach_sqlite_foreign_key_listener(engine)
+
+ENGINE_DB_CONFIG: DatabaseConfigSnapshot = RESOLVED_DB_CONFIG
+ENGINE_DB_FINGERPRINT = compute_database_config_fingerprint(ENGINE_DB_CONFIG)
+
+
+def get_engine_database_config() -> DatabaseConfigSnapshot:
+    """Returns the immutable config snapshot recorded at SQLAlchemy engine construction."""
+    return ENGINE_DB_CONFIG
+
+
+def get_engine_database_fingerprint():
+    """Returns the immutable non-secret fingerprint captured at engine construction."""
+    return ENGINE_DB_FINGERPRINT
+
+
+def verify_engine_database_config(live_db_config: DatabaseConfigSnapshot) -> None:
+    """
+    Fails closed if the active SQLAlchemy engine snapshot (including CA trust content SHA-256)
+    differs from the validated live startup configuration. Never mutates or reconstructs the engine.
+    """
+    if compute_database_config_fingerprint(live_db_config) != ENGINE_DB_FINGERPRINT:
+        raise RuntimeError(
+            "DATABASE_CONFIG_DRIFT: Active database engine configuration does not match validated startup environment or CA trust material."
+        )
 
 async_session_factory = async_sessionmaker(
     bind=engine,

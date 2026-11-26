@@ -252,8 +252,10 @@ _UNSUPPORTED_DB_SSL_QUERY_PARAMS = frozenset({
     "sslcrl",
     "sslpassword",
     "sslnegotiation",
+    "ssl_min_protocol_version",
+    "ssl_max_protocol_version",
+    "channel_binding",
 })
-_SUPPORTED_CHANNEL_BINDING_NOOP = frozenset({"disable", "prefer"})
 
 
 @dataclass(frozen=True)
@@ -390,11 +392,6 @@ def resolve_database_config(
 
     url_ssl_mode = _single_query_value(query_map, "sslmode")
     url_root_cert = _single_query_value(query_map, "sslrootcert")
-    channel_binding = _single_query_value(query_map, "channel_binding")
-    if channel_binding is not None:
-        cb_low = channel_binding.lower()
-        if cb_low not in _SUPPORTED_CHANNEL_BINDING_NOOP:
-            raise ValueError("Unsupported PostgreSQL channel_binding setting for asyncpg; failing closed")
 
     env_ssl_mode_raw = (os.environ.get("DB_SSL_MODE") if db_ssl_mode is None else db_ssl_mode)
     env_ssl_mode = env_ssl_mode_raw.strip().lower() if isinstance(env_ssl_mode_raw, str) and env_ssl_mode_raw.strip() else None
@@ -503,15 +500,61 @@ def build_asyncpg_ssl_argument(db_cfg: DatabaseConfigSnapshot) -> Any:
     raise ValueError("Unsupported database TLS sslmode value")
 
 
-def compute_database_env_fingerprint(env: Optional[str] = None) -> Tuple[bool, str, str, str]:
-    """Non-raising fingerprint of database & TLS env inputs for lifespan drift detection."""
+def _hash_cert_path_nonraising(raw_path: str) -> str:
+    clean = (raw_path or "").strip()
+    if not clean:
+        return ""
+    abs_path = os.path.abspath(clean)
+    try:
+        if not os.path.isfile(abs_path):
+            return "<missing>"
+        with open(abs_path, "rb") as f:
+            return f"sha256:{hashlib.sha256(f.read()).hexdigest()}"
+    except OSError:
+        return "<unreadable>"
+
+
+def compute_database_config_fingerprint(
+    db_cfg: DatabaseConfigSnapshot,
+) -> Tuple[bool, str, str, str, str, str]:
+    """Returns an immutable non-secret fingerprint of a resolved engine/database config and CA bytes."""
+    url_hash = hashlib.sha256(db_cfg.normalized_url.encode("utf-8")).hexdigest()
+    cert_path_hash = (
+        hashlib.sha256(os.path.abspath(db_cfg.root_cert_path).encode("utf-8")).hexdigest()
+        if db_cfg.root_cert_path
+        else ""
+    )
+    return (
+        db_cfg.is_production,
+        db_cfg.dialect,
+        url_hash,
+        db_cfg.sslmode or "",
+        cert_path_hash,
+        db_cfg.root_cert_sha256 or "",
+    )
+
+
+def compute_database_env_fingerprint(env: Optional[str] = None) -> Tuple[bool, str, str, str, str]:
+    """Non-raising fingerprint of database & TLS env inputs plus CA file bytes for lifespan drift detection."""
     is_prod = is_production_environment(env)
     raw_url = os.environ.get("DATABASE_URL")
     url_hash = hashlib.sha256((raw_url or "").strip().encode("utf-8")).hexdigest() if raw_url is not None else "<unset>"
     ssl_mode = (os.environ.get("DB_SSL_MODE") or "").strip().lower()
     raw_cert = (os.environ.get("DB_SSL_ROOT_CERT") or "").strip()
-    cert_hash = hashlib.sha256(os.path.abspath(raw_cert).encode("utf-8")).hexdigest() if raw_cert else ""
-    return (is_prod, url_hash, ssl_mode, cert_hash)
+    if not raw_cert and raw_url:
+        try:
+            from sqlalchemy.engine import make_url
+            parsed_url = make_url(raw_url.strip())
+            q_cert = parsed_url.query.get("sslrootcert")
+            if isinstance(q_cert, (list, tuple)):
+                raw_cert = str(q_cert[-1]).strip() if q_cert else ""
+            elif isinstance(q_cert, str):
+                raw_cert = q_cert.strip()
+        except Exception:
+            raw_cert = ""
+    cert_path_hash = hashlib.sha256(os.path.abspath(raw_cert).encode("utf-8")).hexdigest() if raw_cert else ""
+    cert_content_hash = _hash_cert_path_nonraising(raw_cert)
+    return (is_prod, url_hash, ssl_mode, cert_path_hash, cert_content_hash)
 
 
 def _resolve_corpus_manifest_path() -> str:
