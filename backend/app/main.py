@@ -21,10 +21,13 @@ from app.core.config import (
     SecurityConfigSnapshot,
     canonicalize_ip_address,
     canonicalize_ip_token,
+    compute_database_env_fingerprint,
     is_production_environment,
     parse_trusted_proxy_networks,
+    resolve_database_config,
     resolve_security_config,
     settings,
+    validate_production_database_config,
 )
 from app.api.endpoints import router as api_router
 from app.services.retrieval_service import get_retrieval_service
@@ -288,6 +291,7 @@ _SECRET_ENV_NAMES = (
     "LIBERTAI_API_KEY",
     "OPENAI_API_KEY",
     "DATABASE_URL",
+    "DB_SSL_ROOT_CERT",
 )
 
 
@@ -729,7 +733,7 @@ async def lifespan(app: FastAPI):
     active_exc: Optional[BaseException] = None
     worker_task = None
     try:
-        # 0. Revalidate live security configuration against constructed app snapshot (fail closed on drift)
+        # 0. Revalidate live security and database configurations against constructed app snapshot (fail closed on drift)
         live_sec = resolve_security_config()
         constructed_sec = getattr(app.state, "_constructed_security_config", None)
         if constructed_sec is not None and live_sec != constructed_sec:
@@ -737,6 +741,17 @@ async def lifespan(app: FastAPI):
                 "SECURITY_CONFIG_DRIFT: Environment, CORS, or trusted proxy configuration changed between app construction and startup."
             )
         is_prod = live_sec.is_production
+
+        live_db_fp = compute_database_env_fingerprint()
+        constructed_db_fp = getattr(app.state, "_constructed_db_fingerprint", None)
+        if constructed_db_fp is not None and live_db_fp != constructed_db_fp:
+            raise RuntimeError(
+                "DATABASE_CONFIG_DRIFT: Database or TLS configuration changed between app construction and startup."
+            )
+        if is_prod:
+            validate_production_database_config()
+        else:
+            resolve_database_config()
 
         # 1. Start bounded retrieval executor (fails if prior incomplete drain is still running)
         start_retrieval_executor()
@@ -841,6 +856,7 @@ def create_app(
         lifespan=lifespan,
     )
     app_instance.state._constructed_security_config = sec
+    app_instance.state._constructed_db_fingerprint = compute_database_env_fingerprint()
 
     @app_instance.exception_handler(StarletteHTTPException)
     async def custom_http_exception_handler(request: Request, exc: StarletteHTTPException):

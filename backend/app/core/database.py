@@ -7,40 +7,52 @@ from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, Asyn
 
 try:
     from app.models.schema import Base
-    from app.core.config import is_production_environment
+    from app.core.config import (
+        DatabaseConfigSnapshot,
+        build_asyncpg_ssl_argument,
+        is_production_environment,
+        resolve_database_config,
+    )
 except ImportError:
     from backend.app.models.schema import Base
-    from backend.app.core.config import is_production_environment
+    from backend.app.core.config import (
+        DatabaseConfigSnapshot,
+        build_asyncpg_ssl_argument,
+        is_production_environment,
+        resolve_database_config,
+    )
 
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+RESOLVED_DB_CONFIG: DatabaseConfigSnapshot = resolve_database_config()
+DATABASE_URL = RESOLVED_DB_CONFIG.normalized_url
 
-# Strict production persistence guard (B41-P1-11, ARCH-P3-02 environment normalization)
-if is_production_environment() and ("sqlite" in DATABASE_URL or ":memory:" in DATABASE_URL):
-    raise RuntimeError("CRITICAL: SQLite/in-memory database is strictly prohibited in production environment!")
 
-# Normalize postgresql:// to postgresql+asyncpg:// if needed
-if DATABASE_URL.startswith("postgresql://"):
-    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
-elif DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+asyncpg://", 1)
-
-def configure_engine_options(url: str):
+def configure_engine_options(url: str, *, db_config: Optional[DatabaseConfigSnapshot] = None):
+    cfg = db_config if db_config is not None else resolve_database_config(database_url=url)
     opts = {
         "echo": False,
         "future": True,
         "pool_pre_ping": True
     }
-    if "postgresql" in url or "postgres" in url:
+    if cfg.dialect == "postgresql+asyncpg" or "postgresql" in url or "postgres" in url:
         # Bounded connection pool tailored for Render Free tier limits (B41-P2-14)
         opts["pool_size"] = int(os.getenv("DB_POOL_SIZE", "5"))
         opts["max_overflow"] = int(os.getenv("DB_MAX_OVERFLOW", "2"))
         opts["pool_timeout"] = 30
-    elif ":memory:" in url:
+        ssl_arg = build_asyncpg_ssl_argument(cfg)
+        if ssl_arg is not None:
+            opts["connect_args"] = {"ssl": ssl_arg}
+    elif ":memory:" in url or cfg.dialect == "sqlite+aiosqlite":
         from sqlalchemy.pool import StaticPool
-        opts["poolclass"] = StaticPool
+        if ":memory:" in url:
+            opts["poolclass"] = StaticPool
         opts["connect_args"] = {"check_same_thread": False}
     return opts
+
+
+def get_database_tls_mode() -> Optional[str]:
+    """Returns safe non-sensitive TLS mode indicator for diagnostics without paths/URLs."""
+    return RESOLVED_DB_CONFIG.sslmode
 
 
 def attach_sqlite_foreign_key_listener(target_engine):
@@ -52,7 +64,10 @@ def attach_sqlite_foreign_key_listener(target_engine):
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
 
-engine = create_async_engine(DATABASE_URL, **configure_engine_options(DATABASE_URL))
+engine = create_async_engine(
+    DATABASE_URL,
+    **configure_engine_options(DATABASE_URL, db_config=RESOLVED_DB_CONFIG),
+)
 attach_sqlite_foreign_key_listener(engine)
 
 async_session_factory = async_sessionmaker(

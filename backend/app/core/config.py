@@ -3,9 +3,11 @@ Application configuration for Dr. Md. Momenul Islam Backend.
 """
 
 from dataclasses import dataclass
+import hashlib
 import ipaddress
 import os
-from typing import Iterable, List, Optional, Tuple, Union
+import ssl
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import urlsplit
 from pydantic import BaseModel
 
@@ -234,6 +236,284 @@ def validate_production_security_config(env: Optional[str] = None) -> SecurityCo
     return resolve_security_config(env=env)
 
 
+DEFAULT_NONPROD_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
+SUPPORTED_DB_SSL_MODES: Tuple[str, ...] = (
+    "disable",
+    "allow",
+    "prefer",
+    "require",
+    "verify-ca",
+    "verify-full",
+)
+_UNSUPPORTED_DB_SSL_QUERY_PARAMS = frozenset({
+    "ssl",
+    "sslcert",
+    "sslkey",
+    "sslcrl",
+    "sslpassword",
+    "sslnegotiation",
+})
+_SUPPORTED_CHANNEL_BINDING_NOOP = frozenset({"disable", "prefer"})
+
+
+@dataclass(frozen=True)
+class DatabaseConfigSnapshot:
+    is_production: bool
+    dialect: str
+    normalized_url: str
+    redacted_target: str
+    sslmode: Optional[str]
+    root_cert_path: Optional[str]
+    root_cert_sha256: Optional[str]
+
+
+def _single_query_value(query_map: Dict[str, Any], key: str) -> Optional[str]:
+    if key not in query_map:
+        return None
+    raw_val = query_map.pop(key)
+    if isinstance(raw_val, (list, tuple)):
+        if len(raw_val) != 1:
+            raise ValueError(f"Duplicate database query parameter '{key}' is not permitted")
+        val = str(raw_val[0]).strip()
+    else:
+        val = str(raw_val).strip()
+    if not val:
+        raise ValueError(f"Empty database query parameter '{key}' is not permitted")
+    return val
+
+
+def _validate_and_hash_root_cert(raw_path: str) -> Tuple[str, str]:
+    clean = (raw_path or "").strip()
+    if not clean:
+        raise ValueError("Database root certificate path cannot be empty")
+    abs_path = os.path.abspath(clean)
+    if not os.path.isfile(abs_path):
+        raise ValueError("Configured database TLS root certificate file does not exist or is not a file")
+    try:
+        with open(abs_path, "rb") as f:
+            cert_bytes = f.read()
+        if not cert_bytes.strip():
+            raise ValueError("Configured database TLS root certificate file is empty")
+        digest = hashlib.sha256(cert_bytes).hexdigest()
+        # Verify PEM trust store parses cleanly before accepting traffic
+        ssl.create_default_context(cafile=abs_path)
+        return abs_path, digest
+    except (OSError, ssl.SSLError, ValueError) as exc:
+        raise ValueError(
+            f"Configured database TLS root certificate is invalid or unreadable ({type(exc).__name__})"
+        ) from None
+
+
+def _is_unix_socket_pg_target(parsed_url: Any, query_map: Dict[str, Any]) -> bool:
+    if parsed_url.host:
+        return False
+    host_param = query_map.get("host")
+    if isinstance(host_param, (list, tuple)):
+        return any(str(item).strip().startswith("/") for item in host_param)
+    return isinstance(host_param, str) and host_param.strip().startswith("/")
+
+
+def resolve_database_config(
+    env: Optional[str] = None,
+    *,
+    database_url: Optional[str] = None,
+    db_ssl_mode: Optional[str] = None,
+    db_ssl_root_cert: Optional[str] = None,
+) -> DatabaseConfigSnapshot:
+    """
+    Canonical resolver and fail-closed validator for database URL and PostgreSQL TLS policy.
+    Uses SQLAlchemy structured URL parsing, rejects sqlite/:memory: and non-verify-full TLS in
+    production, detects conflicting URL vs env TLS settings, and strips sslmode/sslrootcert from
+    the normalized SQLAlchemy URL so asyncpg receives an explicit validated SSLContext.
+    """
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError
+
+    is_prod = is_production_environment(env)
+
+    if database_url is None:
+        raw_env_url = os.environ.get("DATABASE_URL")
+        if raw_env_url is None:
+            if is_prod:
+                raise RuntimeError("CRITICAL: DATABASE_URL is required in production environment!")
+            raw_url = DEFAULT_NONPROD_DATABASE_URL
+        else:
+            raw_url = raw_env_url.strip()
+            if not raw_url:
+                raise ValueError("DATABASE_URL cannot be empty")
+    else:
+        raw_url = database_url.strip()
+        if not raw_url:
+            raise ValueError("DATABASE_URL cannot be empty")
+
+    if is_prod and ("sqlite" in raw_url.lower() or ":memory:" in raw_url.lower()):
+        raise RuntimeError("CRITICAL: SQLite/in-memory database is strictly prohibited in production environment!")
+
+    try:
+        parsed = make_url(raw_url)
+    except (ArgumentError, ValueError):
+        raise ValueError("Invalid DATABASE_URL format") from None
+
+    driver = (parsed.drivername or "").strip().lower()
+    if driver in ("sqlite", "sqlite+aiosqlite"):
+        if is_prod:
+            raise RuntimeError("CRITICAL: SQLite/in-memory database is strictly prohibited in production environment!")
+        env_ssl_mode = (os.environ.get("DB_SSL_MODE", "") if db_ssl_mode is None else db_ssl_mode).strip()
+        env_ssl_cert = (os.environ.get("DB_SSL_ROOT_CERT", "") if db_ssl_root_cert is None else db_ssl_root_cert).strip()
+        if env_ssl_mode or env_ssl_cert:
+            raise ValueError("DB_SSL_MODE / DB_SSL_ROOT_CERT cannot be used with SQLite databases")
+        norm_url_obj = parsed.set(drivername="sqlite+aiosqlite")
+        norm_url = norm_url_obj.render_as_string(hide_password=False)
+        if parsed.database == ":memory:":
+            # SQLAlchemy's render_as_string URL-encodes ':memory:' -> '%3Amemory%3A', which would open a disk file instead of memory.
+            norm_url = norm_url.replace("/%3Amemory%3A", "/:memory:", 1)
+        redacted = f"sqlite+aiosqlite:///{parsed.database or ':memory:'}"
+        return DatabaseConfigSnapshot(
+            is_production=False,
+            dialect="sqlite+aiosqlite",
+            normalized_url=norm_url,
+            redacted_target=redacted,
+            sslmode=None,
+            root_cert_path=None,
+            root_cert_sha256=None,
+        )
+
+    if driver not in ("postgresql", "postgres", "postgresql+asyncpg"):
+        raise ValueError("Unsupported DATABASE_URL driver; expected PostgreSQL or non-production SQLite")
+
+    query_map: Dict[str, Any] = dict(parsed.query)
+    for bad_key in sorted(_UNSUPPORTED_DB_SSL_QUERY_PARAMS):
+        if bad_key in query_map:
+            raise ValueError(
+                f"Unsupported database TLS query parameter '{bad_key}'; fail closed without ignoring security parameter"
+            )
+
+    url_ssl_mode = _single_query_value(query_map, "sslmode")
+    url_root_cert = _single_query_value(query_map, "sslrootcert")
+    channel_binding = _single_query_value(query_map, "channel_binding")
+    if channel_binding is not None:
+        cb_low = channel_binding.lower()
+        if cb_low not in _SUPPORTED_CHANNEL_BINDING_NOOP:
+            raise ValueError("Unsupported PostgreSQL channel_binding setting for asyncpg; failing closed")
+
+    env_ssl_mode_raw = (os.environ.get("DB_SSL_MODE") if db_ssl_mode is None else db_ssl_mode)
+    env_ssl_mode = env_ssl_mode_raw.strip().lower() if isinstance(env_ssl_mode_raw, str) and env_ssl_mode_raw.strip() else None
+    url_ssl_mode_norm = url_ssl_mode.lower() if url_ssl_mode is not None else None
+
+    if url_ssl_mode_norm is not None and env_ssl_mode is not None and url_ssl_mode_norm != env_ssl_mode:
+        raise ValueError("Conflicting database TLS sslmode settings between DATABASE_URL and DB_SSL_MODE")
+
+    if url_ssl_mode_norm is not None:
+        effective_sslmode = url_ssl_mode_norm
+    elif env_ssl_mode is not None:
+        effective_sslmode = env_ssl_mode
+    else:
+        effective_sslmode = "verify-full" if is_prod else "prefer"
+
+    if effective_sslmode not in SUPPORTED_DB_SSL_MODES:
+        raise ValueError("Unsupported database TLS sslmode value")
+
+    unix_socket = _is_unix_socket_pg_target(parsed, query_map)
+    if is_prod:
+        if unix_socket or not parsed.host:
+            raise RuntimeError(
+                "CRITICAL: Production PostgreSQL configuration requires a TCP hostname for verify-full TLS verification!"
+            )
+        if effective_sslmode != "verify-full":
+            raise RuntimeError(
+                "CRITICAL: Production PostgreSQL connections MUST use sslmode=verify-full (no require or plaintext fallback permitted)!"
+            )
+
+    env_cert_raw = (os.environ.get("DB_SSL_ROOT_CERT") if db_ssl_root_cert is None else db_ssl_root_cert)
+    env_cert = env_cert_raw.strip() if isinstance(env_cert_raw, str) and env_cert_raw.strip() else None
+
+    if url_root_cert is not None and env_cert is not None:
+        if os.path.abspath(url_root_cert) != os.path.abspath(env_cert):
+            raise ValueError("Conflicting database TLS root certificate paths between DATABASE_URL and DB_SSL_ROOT_CERT")
+
+    raw_cert = url_root_cert if url_root_cert is not None else env_cert
+    if raw_cert is not None and effective_sslmode == "disable":
+        raise ValueError("Custom database TLS root certificate cannot be configured when sslmode=disable")
+
+    root_cert_path: Optional[str] = None
+    root_cert_sha256: Optional[str] = None
+    if raw_cert is not None:
+        root_cert_path, root_cert_sha256 = _validate_and_hash_root_cert(raw_cert)
+
+    # Local dev Unix domain sockets (e.g. pgserver) do not negotiate TCP TLS unless explicitly verified on TCP
+    if unix_socket and url_ssl_mode_norm is None and env_ssl_mode is None:
+        effective_sslmode = "disable"
+
+    norm_url_obj = parsed.set(drivername="postgresql+asyncpg", query=query_map)
+    normalized_url = norm_url_obj.render_as_string(hide_password=False)
+    host_label = parsed.host or ("unix-socket" if unix_socket else "<unknown-host>")
+    if parsed.host and ":" in parsed.host and not parsed.host.startswith("["):
+        host_label = f"[{parsed.host}]"
+    port_label = f":{parsed.port}" if parsed.port else ""
+    db_label = f"/{parsed.database}" if parsed.database else ""
+    redacted_target = f"postgresql+asyncpg://{host_label}{port_label}{db_label}"
+
+    return DatabaseConfigSnapshot(
+        is_production=is_prod,
+        dialect="postgresql+asyncpg",
+        normalized_url=normalized_url,
+        redacted_target=redacted_target,
+        sslmode=effective_sslmode,
+        root_cert_path=root_cert_path,
+        root_cert_sha256=root_cert_sha256,
+    )
+
+
+def validate_production_database_config(env: Optional[str] = None) -> DatabaseConfigSnapshot:
+    """Validates live database & TLS configuration, failing closed on invalid production settings."""
+    return resolve_database_config(env=env)
+
+
+def build_asyncpg_ssl_argument(db_cfg: DatabaseConfigSnapshot) -> Any:
+    """Builds the explicit asyncpg connect_args['ssl'] parameter without silent downgrades."""
+    if db_cfg.dialect != "postgresql+asyncpg":
+        return None
+    mode = db_cfg.sslmode
+    if mode == "disable":
+        return False
+    if mode in ("allow", "prefer"):
+        return mode
+    if mode == "require":
+        if db_cfg.is_production:
+            raise RuntimeError("CRITICAL: sslmode=require is prohibited in production; verify-full is required")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        return ctx
+    if mode == "verify-ca":
+        if db_cfg.is_production:
+            raise RuntimeError("CRITICAL: sslmode=verify-ca is prohibited as production default; verify-full is required")
+        ctx = ssl.create_default_context(cafile=db_cfg.root_cert_path)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        return ctx
+    if mode == "verify-full":
+        ctx = ssl.create_default_context(cafile=db_cfg.root_cert_path)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = True
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        return ctx
+    raise ValueError("Unsupported database TLS sslmode value")
+
+
+def compute_database_env_fingerprint(env: Optional[str] = None) -> Tuple[bool, str, str, str]:
+    """Non-raising fingerprint of database & TLS env inputs for lifespan drift detection."""
+    is_prod = is_production_environment(env)
+    raw_url = os.environ.get("DATABASE_URL")
+    url_hash = hashlib.sha256((raw_url or "").strip().encode("utf-8")).hexdigest() if raw_url is not None else "<unset>"
+    ssl_mode = (os.environ.get("DB_SSL_MODE") or "").strip().lower()
+    raw_cert = (os.environ.get("DB_SSL_ROOT_CERT") or "").strip()
+    cert_hash = hashlib.sha256(os.path.abspath(raw_cert).encode("utf-8")).hexdigest() if raw_cert else ""
+    return (is_prod, url_hash, ssl_mode, cert_hash)
+
+
 def _resolve_corpus_manifest_path() -> str:
     # 1. Check explicit env var
     env_path = os.environ.get("CORPUS_MANIFEST_PATH")
@@ -399,8 +679,8 @@ class AppSettings(BaseModel):
     LLM_TIMEOUT_SECONDS: int = int(os.environ.get("LLM_TIMEOUT_SECONDS", "30"))
     LLM_MAX_RETRIES: int = int(os.environ.get("LLM_MAX_RETRIES", "2"))
 
-    # Database URL
-    DATABASE_URL: str = os.environ.get("DATABASE_URL", "sqlite:///./prototype_app.db")
+    # Database URL (canonical default matches database.py non-production fallback)
+    DATABASE_URL: str = os.environ.get("DATABASE_URL", DEFAULT_NONPROD_DATABASE_URL)
 
 
 settings = AppSettings()

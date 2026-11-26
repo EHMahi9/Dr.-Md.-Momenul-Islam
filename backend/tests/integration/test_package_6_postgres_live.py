@@ -17,6 +17,7 @@ import multiprocessing
 import os
 import subprocess
 import sys
+import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse, urlunparse
@@ -446,51 +447,96 @@ async def test_pg_live_production_env_normalization_and_init_db(pg_empty_db):
     assert bad_proc.returncode != 0
     assert "SQLite/in-memory database is strictly prohibited in production" in bad_proc.stderr
 
-    # 2. Production mode with postgresql:// normalizes to postgresql+asyncpg:// and executes init_db() cleanly
-    env_prod = os.environ.copy()
-    env_prod["ENVIRONMENT"] = "production"
-    env_prod["DATABASE_URL"] = raw_pg_url
-    env_prod["PYTHONPATH"] = backend_dir
-    good_proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import asyncio, app.core.database as d\n"
-                "assert d.DATABASE_URL.startswith('postgresql+asyncpg://'), d.DATABASE_URL\n"
-                "asyncio.run(d.init_db())\n"
-                "asyncio.run(d.engine.dispose())\n"
-                "print('PROD_INIT_DB_OK')"
-            ),
-        ],
-        env=env_prod,
-        capture_output=True,
-        text=True,
-        timeout=25,
+    # 2. Production mode with postgresql:// + verify-full TLS + custom CA normalizes to postgresql+asyncpg://
+    #    and executes init_db() cleanly against an ephemeral TLS-enabled PostgreSQL instance
+    from tests.test_stage_3_2_postgres_tls import (
+        create_ephemeral_pki,
+        find_pg_bin_dir,
+        run_ephemeral_tls_postgres,
     )
-    assert good_proc.returncode == 0, f"stderr={good_proc.stderr} stdout={good_proc.stdout}"
-    assert "PROD_INIT_DB_OK" in good_proc.stdout
 
-    async with engine.connect() as conn:
-        tables = {
-            r[0]
-            for r in (
-                await conn.execute(
-                    text(
-                        "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
-                    )
-                )
-            ).fetchall()
-        }
-        assert {
-            "candidates",
-            "candidate_sessions",
-            "candidate_turns",
-            "evaluations",
-            "emergency_audits",
-            "idempotency_records",
-            "nonce_ledger",
-        }.issubset(tables)
+    pg_bin_dir = find_pg_bin_dir()
+    if pg_bin_dir is None:
+        pytest.fail("pg_ctl/initdb binaries are required to validate live production TLS PostgreSQL startup")
+
+    with tempfile.TemporaryDirectory(prefix="pkg6_prod_tls_") as tmp_dir:
+        pki = create_ephemeral_pki(tmp_dir)
+        with run_ephemeral_tls_postgres(
+            pg_bin_dir,
+            tmp_dir,
+            cert_file=pki["valid_crt"],
+            key_file=pki["valid_key"],
+            ca_file=pki["ca_crt"],
+            ssl_on=True,
+        ) as tls_pg_url:
+            env_prod = os.environ.copy()
+            env_prod["ENVIRONMENT"] = "production"
+            env_prod["DATABASE_URL"] = tls_pg_url
+            env_prod["DB_SSL_MODE"] = "verify-full"
+            env_prod["DB_SSL_ROOT_CERT"] = pki["ca_crt"]
+            env_prod["PYTHONPATH"] = backend_dir
+            good_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import asyncio, app.core.database as d\n"
+                        "assert d.DATABASE_URL.startswith('postgresql+asyncpg://'), d.DATABASE_URL\n"
+                        "assert 'sslmode' not in d.DATABASE_URL\n"
+                        "assert d.get_database_tls_mode() == 'verify-full'\n"
+                        "asyncio.run(d.init_db())\n"
+                        "asyncio.run(d.engine.dispose())\n"
+                        "print('PROD_INIT_DB_OK')"
+                    ),
+                ],
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert good_proc.returncode == 0, f"stderr={good_proc.stderr} stdout={good_proc.stdout}"
+            assert "PROD_INIT_DB_OK" in good_proc.stdout
+
+            # Verify created tables on the live TLS server directly via verify-full engine
+            from app.core.config import resolve_database_config
+            prod_cfg = resolve_database_config(
+                env="production",
+                database_url=tls_pg_url,
+                db_ssl_mode="verify-full",
+                db_ssl_root_cert=pki["ca_crt"],
+            )
+            tls_engine = create_async_engine(
+                prod_cfg.normalized_url,
+                **configure_engine_options(prod_cfg.normalized_url, db_config=prod_cfg),
+            )
+            try:
+                async with tls_engine.connect() as conn:
+                    tables = {
+                        r[0]
+                        for r in (
+                            await conn.execute(
+                                text(
+                                    "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+                                )
+                            )
+                        ).fetchall()
+                    }
+                    assert {
+                        "candidates",
+                        "candidate_sessions",
+                        "candidate_turns",
+                        "evaluations",
+                        "emergency_audits",
+                        "idempotency_records",
+                        "nonce_ledger",
+                    }.issubset(tables)
+            finally:
+                await tls_engine.dispose()
+
+    # 3. Also verify legacy plain pg_empty_db schema init in non-production fixture
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(ensure_schema_upgrades)
 
 
 @pytest.mark.asyncio
