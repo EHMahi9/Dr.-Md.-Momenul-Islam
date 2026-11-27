@@ -575,3 +575,172 @@ async def test_nonprod_sqlite_bootstrap_works_and_sidecar_dbs_stay_untouched():
 
     after = {name: _sha256_file(BACKEND_DIR / name) for name in before}
     assert after == before
+
+
+@pytest.mark.asyncio
+async def test_exact_schema_parity_rejects_unexpected_columns_defaults_constraints_and_tables():
+    """
+    Remediation verification (#1E-C):
+    Even when alembic_version matches head (or in a brownfield pre-stamp schema),
+    introducing an unexpected extra column, unexpected server default, unexpected CHECK/index,
+    or unexpected table in current_schema() MUST:
+      1. Fail closed on production startup (init_db / lifespan),
+      2. Refuse brownfield verification and stamp (BROWNFIELD_STAMP_REFUSED),
+      3. Leave alembic_version absent (no stamping) and perform zero schema mutations.
+    """
+    pg_bin = _resolve_pg_bin_dir_or_fail()
+    with tempfile.TemporaryDirectory(prefix="alembic_extra_col_") as td:
+        pki = create_ephemeral_pki(td)
+        with run_ephemeral_tls_postgres(
+            pg_bin,
+            td,
+            cert_file=pki["valid_crt"],
+            key_file=pki["valid_key"],
+            ca_file=pki["ca_crt"],
+            ssl_on=True,
+        ) as tls_url:
+            env_prod = _prod_env(tls_url, pki["ca_crt"])
+
+            # Part A: Brownfield 7-table schema with an extra column -> refuses verify & stamp without touching DB
+            async with _open_tls_pg_engine(tls_url, pki["ca_crt"]) as (eng, _):
+                async with eng.begin() as conn:
+                    await conn.run_sync(Base.metadata.create_all)
+                    await conn.run_sync(ensure_schema_upgrades)
+                    await conn.execute(
+                        text("ALTER TABLE candidate_sessions ADD COLUMN unexpected_sensitive_value TEXT")
+                    )
+
+            vb_bad = subprocess.run(
+                [sys.executable, "-m", "app.core.migrations", "verify-brownfield"],
+                cwd=str(BACKEND_DIR),
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert vb_bad.returncode != 0
+            assert "BROWNFIELD_STAMP_REFUSED" in vb_bad.stderr
+            assert "unexpected_sensitive_value" in vb_bad.stderr
+
+            stamp_bad = subprocess.run(
+                [sys.executable, "-m", "app.core.migrations", "stamp-brownfield"],
+                cwd=str(BACKEND_DIR),
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert stamp_bad.returncode != 0
+            assert "BROWNFIELD_STAMP_REFUSED" in stamp_bad.stderr
+            assert "unexpected_sensitive_value" in stamp_bad.stderr
+
+            async with _open_tls_pg_engine(tls_url, pki["ca_crt"]) as (eng, _):
+                async with eng.connect() as conn:
+                    assert (
+                        await conn.execute(
+                            text(
+                                "SELECT COUNT(*) FROM pg_tables WHERE schemaname = current_schema() AND tablename = 'alembic_version'"
+                            )
+                        )
+                    ).scalar_one() == 0
+                    cols_before = [
+                        r[0]
+                        for r in (
+                            await conn.execute(
+                                text(
+                                    "SELECT column_name FROM information_schema.columns "
+                                    "WHERE table_schema = current_schema() AND table_name = 'candidate_sessions' "
+                                    "ORDER BY ordinal_position"
+                                )
+                            )
+                        ).fetchall()
+                    ]
+                    assert "unexpected_sensitive_value" in cols_before
+
+                # Now reset to clean Alembic head migration for Part B production startup checks
+                async with eng.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "DROP TABLE IF EXISTS nonce_ledger, idempotency_records, emergency_audits, "
+                            "evaluations, candidate_turns, candidate_sessions, candidates CASCADE"
+                        )
+                    )
+
+            cfg = get_alembic_config(database_url=tls_url, environ=env_prod)
+            command.upgrade(cfg, "head")
+
+            # Part B1: alembic_version matches head, add unexpected column -> production init_db & lifespan fail closed
+            async with _open_tls_pg_engine(tls_url, pki["ca_crt"]) as (eng, _):
+                async with eng.begin() as conn:
+                    await conn.execute(
+                        text("ALTER TABLE candidate_sessions ADD COLUMN unexpected_sensitive_value TEXT")
+                    )
+
+            prod_fail_col = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import asyncio\n"
+                        "from unittest.mock import patch\n"
+                        "import app.main as m\n"
+                        "with patch.object(m, 'get_retrieval_service', return_value=None):\n"
+                        "    async def _run():\n"
+                        "        async with m.lifespan(m.app):\n"
+                        "            pass\n"
+                        "    asyncio.run(_run())\n"
+                    ),
+                ],
+                cwd=str(BACKEND_DIR),
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert prod_fail_col.returncode != 0
+            assert "SCHEMA_MIGRATION_ERROR" in prod_fail_col.stderr
+            assert "unexpected_sensitive_value" in prod_fail_col.stderr
+
+            # Verify read-only failure did not drop/mutate the unexpected column either
+            async with _open_tls_pg_engine(tls_url, pki["ca_crt"]) as (eng, _):
+                async with eng.begin() as conn:
+                    cols_after = {
+                        r[0]
+                        for r in (
+                            await conn.execute(
+                                text(
+                                    "SELECT column_name FROM information_schema.columns "
+                                    "WHERE table_schema = current_schema() AND table_name = 'candidate_sessions'"
+                                )
+                            )
+                        ).fetchall()
+                    }
+                    assert "unexpected_sensitive_value" in cols_after
+                    await conn.execute(
+                        text("ALTER TABLE candidate_sessions DROP COLUMN unexpected_sensitive_value")
+                    )
+
+                    # Part B2: unexpected server default, unexpected index, unexpected CHECK, and unexpected table
+                    await conn.execute(text("ALTER TABLE candidates ALTER COLUMN status SET DEFAULT 'ACTIVE'"))
+                async with eng.connect() as conn:
+                    errs = await conn.run_sync(collect_schema_invariant_errors)
+                    assert any("unexpected server default" in e and "candidates.status" in e for e in errs), errs
+
+                async with eng.begin() as conn:
+                    await conn.execute(text("ALTER TABLE candidates ALTER COLUMN status DROP DEFAULT"))
+                    await conn.execute(text("CREATE INDEX ix_rogue_extra ON candidates (status)"))
+                async with eng.connect() as conn:
+                    errs = await conn.run_sync(collect_schema_invariant_errors)
+                    assert any("unexpected index 'ix_rogue_extra'" in e for e in errs), errs
+
+                async with eng.begin() as conn:
+                    await conn.execute(text("DROP INDEX ix_rogue_extra"))
+                    await conn.execute(text("CREATE TABLE rogue_table (id INTEGER PRIMARY KEY)"))
+                async with eng.connect() as conn:
+                    errs = await conn.run_sync(collect_schema_invariant_errors)
+                    assert any("unexpected table(s) present: ['rogue_table']" in e for e in errs), errs
+
+                async with eng.begin() as conn:
+                    await conn.execute(text("DROP TABLE rogue_table"))
+                async with eng.connect() as conn:
+                    assert await conn.run_sync(collect_schema_invariant_errors) == []

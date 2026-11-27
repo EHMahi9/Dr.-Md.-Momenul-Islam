@@ -411,7 +411,12 @@ def _check_validator(validator_key: str, sqltext: Optional[str]) -> bool:
 
 def collect_schema_invariant_errors(sync_conn) -> list[str]:
     """
-    Pure read-only structural & semantic schema verifier across all 7 ORM tables.
+    Pure read-only exact structural & semantic schema verifier across all 7 ORM tables.
+    Enforces exact parity (zero missing AND zero unexpected objects) across:
+      - Managed tables in current_schema() (only the 7 ORM tables + alembic_version permitted),
+      - Column names, types, nullability, and server defaults (no unexpected defaults),
+      - Primary keys, Foreign keys (+ ON DELETE), Unique constraints, Validated CHECK constraints,
+      - Explicit indexes (excluding PostgreSQL constraint-backing indexes reported via duplicates_constraint).
     Returns an empty list when all invariants hold, otherwise concrete mismatch reasons.
     Never performs DDL or mutating queries.
     """
@@ -419,6 +424,10 @@ def collect_schema_invariant_errors(sync_conn) -> list[str]:
     dialect_name = sync_conn.dialect.name
     errors: list[str] = []
     existing_tables = set(inspector.get_table_names())
+    expected_table_names = {spec.name for spec in EXPECTED_SCHEMA_TABLES}
+    unexpected_tables = sorted(existing_tables - expected_table_names - {"alembic_version"})
+    if unexpected_tables:
+        errors.append(f"unexpected table(s) present: {unexpected_tables}")
 
     pg_unvalidated_checks: set[tuple[str, str]] = set()
     if dialect_name == "postgresql":
@@ -442,6 +451,11 @@ def collect_schema_invariant_errors(sync_conn) -> list[str]:
             continue
 
         actual_cols = {col["name"]: col for col in inspector.get_columns(tname)}
+        expected_col_names = {col_spec.name for col_spec in table_spec.columns}
+        extra_cols = sorted(set(actual_cols) - expected_col_names)
+        if extra_cols:
+            errors.append(f"{tname}: unexpected extra column(s) {extra_cols}")
+
         for col_spec in table_spec.columns:
             actual_col = actual_cols.get(col_spec.name)
             if actual_col is None:
@@ -455,12 +469,16 @@ def collect_schema_invariant_errors(sync_conn) -> list[str]:
             type_err = _column_type_matches(actual_col.get("type"), col_spec, dialect_name)
             if type_err is not None:
                 errors.append(f"{tname}.{col_spec.name}: {type_err}")
+            raw_default = actual_col.get("default")
             if col_spec.default_pattern is not None:
-                raw_default = actual_col.get("default")
                 if raw_default is None or not re.search(col_spec.default_pattern, str(raw_default)):
                     errors.append(
                         f"{tname}.{col_spec.name}: missing or mismatched server default {col_spec.default_pattern!r} (got {raw_default!r})"
                     )
+            elif raw_default is not None:
+                errors.append(
+                    f"{tname}.{col_spec.name}: unexpected server default {raw_default!r}"
+                )
 
         pk = inspector.get_pk_constraint(tname) or {}
         pk_cols = tuple(pk.get("constrained_columns") or ())
@@ -470,6 +488,20 @@ def collect_schema_invariant_errors(sync_conn) -> list[str]:
             errors.append(f"{tname}: expected PK name {table_spec.pg_pk_name!r}, got {pk.get('name')!r}")
 
         actual_fks = inspector.get_foreign_keys(tname)
+        expected_fk_sigs = {
+            (fk.constrained_columns, fk.referred_table, fk.referred_columns)
+            for fk in table_spec.fks
+        }
+        for fk in actual_fks:
+            fk_sig = (
+                tuple(fk.get("constrained_columns") or ()),
+                fk.get("referred_table"),
+                tuple(fk.get("referred_columns") or ()),
+            )
+            if fk_sig not in expected_fk_sigs:
+                errors.append(
+                    f"{tname}: unexpected FK constraint {fk.get('name')!r} {fk_sig}"
+                )
         for fk_spec in table_spec.fks:
             matched_fk = None
             for fk in actual_fks:
@@ -496,6 +528,17 @@ def collect_schema_invariant_errors(sync_conn) -> list[str]:
                 )
 
         actual_uniques = inspector.get_unique_constraints(tname)
+        expected_uq_names = {u.name for u in table_spec.uniques}
+        expected_uq_cols = {u.column_names for u in table_spec.uniques}
+        for u in actual_uniques:
+            u_cols = tuple(u.get("column_names") or ())
+            u_name = u.get("name")
+            if dialect_name == "postgresql":
+                if (u_name, u_cols) not in {(x.name, x.column_names) for x in table_spec.uniques}:
+                    errors.append(f"{tname}: unexpected UNIQUE constraint {u_name!r} on {u_cols}")
+            elif u_cols not in expected_uq_cols:
+                errors.append(f"{tname}: unexpected UNIQUE constraint {u_name!r} on {u_cols}")
+
         for uq_spec in table_spec.uniques:
             if dialect_name == "postgresql":
                 matched_uq = next(
@@ -522,6 +565,13 @@ def collect_schema_invariant_errors(sync_conn) -> list[str]:
                 )
 
         actual_checks = inspector.get_check_constraints(tname)
+        expected_chk_names = {c.name.lower() for c in table_spec.checks}
+        for chk in actual_checks:
+            cname = (chk.get("name") or "").strip()
+            if cname.lower() not in expected_chk_names:
+                errors.append(
+                    f"{tname}: unexpected CHECK constraint {cname!r} ({chk.get('sqltext')!r})"
+                )
         for chk_spec in table_spec.checks:
             by_name = [
                 c
@@ -540,6 +590,16 @@ def collect_schema_invariant_errors(sync_conn) -> list[str]:
                 )
 
         actual_indexes = inspector.get_indexes(tname)
+        expected_idx_sigs = {(i.name, i.column_names, i.unique) for i in table_spec.indexes}
+        for idx in actual_indexes:
+            idx_name = idx.get("name")
+            if idx.get("duplicates_constraint") or idx_name in expected_uq_names:
+                continue
+            idx_sig = (idx_name, tuple(idx.get("column_names") or ()), bool(idx.get("unique", False)))
+            if idx_sig not in expected_idx_sigs:
+                errors.append(
+                    f"{tname}: unexpected index {idx_name!r} (cols={idx_sig[1]}, unique={idx_sig[2]})"
+                )
         for idx_spec in table_spec.indexes:
             matched_idx = next(
                 (

@@ -22,7 +22,7 @@
    - Production startup (`ENVIRONMENT=production`) NEVER runs `Base.metadata.create_all` or `ALTER TABLE` (`ensure_schema_upgrades`).
    - Instead, `lifespan()` -> `init_db()` -> `verify_production_schema()` connects read-only via verified `verify-full` TLS + B1 timeouts and **fails closed** unless:
      - `alembic_version` exists, contains a single row, and matches the application Alembic head (`0001_initial_viva_schema`), AND
-     - All 7 tables satisfy every column, type, nullability, default (`idle_ttl_sec DEFAULT 900`), PK, FK (`ON DELETE CASCADE`/`SET NULL`), unique constraint name (including `evaluations_turn_id_key`), valid CHECK constraint semantics, and index invariant.
+     - Exact schema parity holds across `current_schema()`: only the 7 managed tables plus `alembic_version` are permitted (no unexpected tables, no unexpected extra columns, no unexpected server defaults, and no unexpected FKs, unique constraints, CHECK constraints, or non-constraint-backing indexes), and every column, type, nullability, default (`idle_ttl_sec DEFAULT 900`), PK, FK (`ON DELETE CASCADE`/`SET NULL`), unique constraint name (including `evaluations_turn_id_key`), valid CHECK constraint semantics, and index matches the baseline contract.
 
 ---
 
