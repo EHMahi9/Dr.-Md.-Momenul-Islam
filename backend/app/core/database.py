@@ -107,39 +107,60 @@ def extract_pg_sqlstate(exc: BaseException) -> Optional[str]:
     return None
 
 
-def _has_closed_pg_tx_indicator(exc: BaseException) -> bool:
-    """
-    Detects PostgreSQL server-closed session terminations (including asyncpg 25P03
-    IdleInTransactionSessionTimeoutError, where asyncpg may close the connection asynchronously
-    so the subsequent statement observes InterfaceError('...underlying connection is closed')
-    with SQLAlchemy connection_invalidated=True).
-    """
+def _walk_exception_chain(exc: BaseException):
     visited = set()
     cur: Optional[BaseException] = exc
     while cur is not None and id(cur) not in visited:
         visited.add(id(cur))
-        cls_name = type(cur).__name__
-        if cls_name in (
-            "IdleInTransactionSessionTimeoutError",
-            "ConnectionDoesNotExistError",
-            "ConnectionResetError",
-        ):
-            return True
-        if getattr(cur, "connection_invalidated", False) is True:
-            return True
-        msg = str(cur).lower()
-        if "underlying connection is closed" in msg or "connection was closed in the middle of operation" in msg or "idle-in-transaction timeout" in msg:
-            return True
+        yield cur
         orig = getattr(cur, "orig", None)
         if isinstance(orig, BaseException) and id(orig) not in visited:
             cur = orig
             continue
         cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+
+
+def _is_positively_identified_idle_tx_timeout(
+    exc: BaseException,
+    sqlstate: Optional[str],
+) -> bool:
+    """
+    Returns True ONLY when the driver positively identified an idle-in-transaction timeout
+    (explicit SQLSTATE 25P03, IdleInTransactionSessionTimeoutError, or explicit
+    idle-in-transaction termination message). Generic socket closes return False.
+    """
+    if sqlstate == "25P03":
+        return True
+    for cur in _walk_exception_chain(exc):
+        if type(cur).__name__ == "IdleInTransactionSessionTimeoutError":
+            return True
+        if "idle-in-transaction timeout" in str(cur).lower():
+            return True
+    return False
+
+
+def _is_generic_connection_loss(exc: BaseException) -> bool:
+    """
+    Detects generic broken/invalidated DB connections without misattributing them to 25P03
+    idle-in-transaction timeouts.
+    """
+    for cur in _walk_exception_chain(exc):
+        cls_name = type(cur).__name__
+        if cls_name in ("ConnectionDoesNotExistError", "ConnectionResetError"):
+            return True
+        if getattr(cur, "connection_invalidated", False) is True:
+            return True
+        msg = str(cur).lower()
+        if "underlying connection is closed" in msg or "connection was closed in the middle of operation" in msg:
+            return True
     return False
 
 
 def classify_pg_timeout_exception(exc: BaseException) -> Optional[PgTimeoutClassification]:
-    """Maps PostgreSQL B1 lock/statement/idle-in-tx timeout failures to sanitized HTTP contracts."""
+    """
+    Maps PostgreSQL B1 lock/statement/idle-in-tx timeouts vs generic connection loss to
+    sanitized HTTP contracts. Never invents a SQLSTATE when the driver did not supply one.
+    """
     sqlstate = extract_pg_sqlstate(exc)
     if sqlstate == "55P03":
         return PgTimeoutClassification(
@@ -159,12 +180,21 @@ def classify_pg_timeout_exception(exc: BaseException) -> Optional[PgTimeoutClass
             retry_after=None,
             invalidate_connection=False,
         )
-    if sqlstate == "25P03" or _has_closed_pg_tx_indicator(exc):
+    if _is_positively_identified_idle_tx_timeout(exc, sqlstate):
         return PgTimeoutClassification(
             status_code=503,
             error_code="DATABASE_TRANSACTION_TIMEOUT",
             message="Database transaction session expired and was terminated; please retry shortly.",
-            sqlstate=sqlstate or "25P03",
+            sqlstate=sqlstate,
+            retry_after="5",
+            invalidate_connection=True,
+        )
+    if _is_generic_connection_loss(exc):
+        return PgTimeoutClassification(
+            status_code=503,
+            error_code="DATABASE_CONNECTION_LOST",
+            message="Database connection was lost or reset; please retry shortly.",
+            sqlstate=sqlstate,
             retry_after="5",
             invalidate_connection=True,
         )

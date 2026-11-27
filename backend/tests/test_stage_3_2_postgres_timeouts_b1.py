@@ -519,7 +519,13 @@ async def test_b1_live_pg_retrieval_inside_idle_in_tx_and_25P03_termination_reco
                     )
                     assert r_25.status_code == 503, r_25.text
                     assert r_25.headers.get("retry-after") == "5"
-                    assert r_25.json()["detail"]["error"] == "DATABASE_TRANSACTION_TIMEOUT"
+                    # asyncpg 0.32.0 may receive FATAL 25P03 asynchronously before the next SQL call,
+                    # surfacing connection_invalidated/closed without driver SQLSTATE (DATABASE_CONNECTION_LOST)
+                    # OR direct 25P03 (DATABASE_TRANSACTION_TIMEOUT); neither invents an unverified SQLSTATE.
+                    assert r_25.json()["detail"]["error"] in (
+                        "DATABASE_TRANSACTION_TIMEOUT",
+                        "DATABASE_CONNECTION_LOST",
+                    )
                     assert eng_25.pool.checkedout() == 0
 
                     # Pool size=1 automatically invalidated dead socket & spawns healthy connection for next request!
@@ -621,6 +627,108 @@ async def test_b1_cancellation_rollback_and_connection_reuse():
                     )
                     assert r_reuse.status_code == 200, r_reuse.text
                     assert r_reuse.json()["version"] == 4
+                    assert eng.pool.checkedout() == 0
+            finally:
+                await eng.dispose()
+
+
+@pytest.mark.asyncio
+async def test_b1_generic_connection_loss_separated_from_25P03_and_sqlstate_never_invented():
+    """
+    Proves generic connection_invalidated=True, ConnectionResetError, ConnectionDoesNotExistError,
+    and closed-connection errors map to DATABASE_CONNECTION_LOST (never DATABASE_TRANSACTION_TIMEOUT)
+    with sqlstate=None when no driver SQLSTATE exists, while rolling back, invalidating, and reusing pool slots.
+    """
+    from sqlalchemy.exc import DBAPIError, InterfaceError
+
+    class _Fake25P03Error(Exception):
+        sqlstate = "25P03"
+
+    class IdleInTransactionSessionTimeoutError(Exception):
+        pass
+
+    class ConnectionResetError(Exception):
+        pass
+
+    class ConnectionDoesNotExistError(Exception):
+        pass
+
+    # 1. Explicit 25P03 or positive idle-tx termination -> DATABASE_TRANSACTION_TIMEOUT
+    c_25_sqlstate = classify_pg_timeout_exception(DBAPIError("stmt", {}, _Fake25P03Error("idle tx")))
+    assert c_25_sqlstate is not None
+    assert c_25_sqlstate.status_code == 503
+    assert c_25_sqlstate.error_code == "DATABASE_TRANSACTION_TIMEOUT"
+    assert c_25_sqlstate.sqlstate == "25P03"
+    assert c_25_sqlstate.retry_after == "5"
+    assert c_25_sqlstate.invalidate_connection is True
+
+    c_25_cls = classify_pg_timeout_exception(IdleInTransactionSessionTimeoutError("terminating"))
+    assert c_25_cls is not None
+    assert c_25_cls.error_code == "DATABASE_TRANSACTION_TIMEOUT"
+    assert c_25_cls.sqlstate is None  # Never invent SQLSTATE when driver did not supply one
+
+    c_25_msg = classify_pg_timeout_exception(RuntimeError("FATAL: terminating connection due to idle-in-transaction timeout"))
+    assert c_25_msg is not None
+    assert c_25_msg.error_code == "DATABASE_TRANSACTION_TIMEOUT"
+    assert c_25_msg.sqlstate is None
+
+    # 2. Generic connection_invalidated / connection reset / closed socket -> DATABASE_CONNECTION_LOST (NOT 25P03)
+    inv_err = InterfaceError("SELECT 1", {}, RuntimeError("generic disconnect"), connection_invalidated=True)
+    for generic_exc in (
+        inv_err,
+        ConnectionResetError("peer reset"),
+        ConnectionDoesNotExistError("connection lost"),
+        InterfaceError("SELECT 1", {}, RuntimeError("cannot call PreparedStatement.fetch(): the underlying connection is closed")),
+    ):
+        cls_res = classify_pg_timeout_exception(generic_exc)
+        assert cls_res is not None, f"Failed to classify {generic_exc!r}"
+        assert cls_res.status_code == 503
+        assert cls_res.error_code == "DATABASE_CONNECTION_LOST"
+        assert cls_res.error_code != "DATABASE_TRANSACTION_TIMEOUT"
+        assert cls_res.sqlstate is None
+        assert cls_res.retry_after == "5"
+        assert cls_res.invalidate_connection is True
+
+    # 3. Live PostgreSQL HTTP route test with pg_terminate_backend() -> DATABASE_CONNECTION_LOST & pool reuse
+    pg_bin = find_pg_bin_dir()
+    if pg_bin is None:
+        pytest.skip("pg_ctl/initdb binaries unavailable")
+
+    with tempfile.TemporaryDirectory(prefix="pg_b1_connloss_") as td:
+        pki = create_ephemeral_pki(td)
+        with run_ephemeral_tls_postgres(
+            pg_bin, td, cert_file=pki["valid_crt"], key_file=pki["valid_key"], ca_file=pki["ca_crt"], ssl_on=True
+        ) as tls_url:
+            eng, sf = _make_pg_tls_engine(tls_url, pki["ca_crt"], pool_size=1)
+            try:
+                async with eng.begin() as conn:
+                    await conn.run_sync(Base.metadata.create_all)
+                cand_id, hdr = await _seed_candidate(sf)
+
+                terminate_once = {"armed": True}
+
+                async def _db_with_peer_reset():
+                    async with sf() as db:
+                        if terminate_once["armed"]:
+                            terminate_once["armed"] = False
+                            # Directly close the checked-out asyncpg raw connection to simulate abrupt network/peer loss
+                            raw_conn = await (await db.connection()).get_raw_connection()
+                            await raw_conn.driver_connection.close()
+                        yield db
+
+                app_loss = create_app()
+                app_loss.dependency_overrides[get_db] = _db_with_peer_reset
+                transport = httpx.ASGITransport(app=app_loss)
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                    r_lost = await client.post("/api/v1/sessions", json={"process_generation_id": "conn-loss"}, headers=hdr)
+                    assert r_lost.status_code == 503, r_lost.text
+                    assert r_lost.json()["detail"]["error"] == "DATABASE_CONNECTION_LOST"
+                    assert r_lost.headers.get("retry-after") == "5"
+                    assert eng.pool.checkedout() == 0
+
+                    # Pool size=1 immediately replaces the invalidated socket on the very next HTTP request
+                    r_ok = await client.post("/api/v1/sessions", json={"process_generation_id": "conn-recover"}, headers=hdr)
+                    assert r_ok.status_code == 201, r_ok.text
                     assert eng.pool.checkedout() == 0
             finally:
                 await eng.dispose()
