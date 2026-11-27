@@ -491,6 +491,41 @@ async def test_pg_live_production_env_normalization_and_init_db(pg_empty_db):
             env_prod["DB_SSL_MODE"] = "verify-full"
             env_prod["DB_SSL_ROOT_CERT"] = pki["ca_crt"]
             env_prod["PYTHONPATH"] = backend_dir
+            # 2a. Production startup on empty/unmigrated DB MUST fail closed (no silent create_all in prod)
+            unmigrated_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import asyncio, app.core.database as d\n"
+                        "assert d.DATABASE_URL.startswith('postgresql+asyncpg://'), d.DATABASE_URL\n"
+                        "assert 'sslmode' not in d.DATABASE_URL\n"
+                        "assert d.get_database_tls_mode() == 'verify-full'\n"
+                        "try:\n"
+                        "    asyncio.run(d.init_db())\n"
+                        "finally:\n"
+                        "    asyncio.run(d.engine.dispose())\n"
+                    ),
+                ],
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert unmigrated_proc.returncode != 0
+            assert "SCHEMA_MIGRATION_ERROR" in unmigrated_proc.stderr
+
+            # 2b. Run Alembic upgrade head in production mode with verify-full TLS, then init_db() passes
+            upgrade_proc = subprocess.run(
+                [sys.executable, "-m", "alembic", "-c", "alembic.ini", "upgrade", "head"],
+                cwd=backend_dir,
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert upgrade_proc.returncode == 0, f"stderr={upgrade_proc.stderr} stdout={upgrade_proc.stdout}"
+
             good_proc = subprocess.run(
                 [
                     sys.executable,

@@ -422,6 +422,16 @@ def ensure_schema_upgrades(sync_conn) -> None:
 
 
 async def init_db():
+    if is_production_environment() or ENGINE_DB_CONFIG.is_production:
+        try:
+            from app.core.migrations import verify_production_schema
+        except ImportError:
+            from backend.app.core.migrations import verify_production_schema
+
+        async with engine.connect() as conn:
+            await conn.run_sync(verify_production_schema)
+        return
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(ensure_schema_upgrades)

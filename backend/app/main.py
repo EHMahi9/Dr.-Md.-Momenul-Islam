@@ -759,10 +759,15 @@ async def lifespan(app: FastAPI):
         # 1. Start bounded retrieval executor (fails if prior incomplete drain is still running)
         start_retrieval_executor()
 
-        # 2. Initialize database tables on startup (Fail closed in production) (B41-P2-08, B42-P2-11)
+        # 2. Initialize database schema (fail-closed Alembic + invariant verification in production;
+        #    SQLite test/non-prod bootstrap preserves local create_all + ensure_schema_upgrades)
         try:
             await init_db()
-            logger.info("Database initialized successfully on startup")
+            logger.info(
+                "Production Alembic schema version and invariants verified on startup"
+                if is_prod
+                else "Database initialized successfully on startup"
+            )
         except Exception as e:
             logger.error("Database init failure on startup (%s): %s", type(e).__name__, _redact_sensitive_text(str(e)))
             if is_prod:
