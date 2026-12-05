@@ -214,7 +214,7 @@ def classify_pg_timeout_exception(exc: BaseException) -> Optional[PgTimeoutClass
             status_code=503,
             error_code="DATABASE_POOL_EXHAUSTED",
             message="Database connection pool is exhausted; please retry shortly.",
-            sqlstate=sqlstate,
+            sqlstate=None,
             retry_after="5",
             invalidate_connection=False,
         )

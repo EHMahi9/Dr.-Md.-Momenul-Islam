@@ -360,7 +360,9 @@ async def get_readiness_status(response: Response):
     except Exception as e:
         logger.error("Readiness check exception (%s)", type(e).__name__)
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        response.headers["Retry-After"] = "5"
+        classified = classify_pg_timeout_exception(e)
+        if classified is not None and classified.error_code == "DATABASE_POOL_EXHAUSTED":
+            response.headers["Retry-After"] = "5"
         return {
             "status": "unhealthy",
             "checks": {

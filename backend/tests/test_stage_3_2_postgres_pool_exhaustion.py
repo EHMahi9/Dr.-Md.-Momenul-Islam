@@ -321,3 +321,24 @@ async def test_live_pg_pool_exhaustion_routes_non_retry_readiness_and_recovery()
                             assert rep["checks"]["database"] is True
             finally:
                 await eng.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unrelated_readiness_exception_has_no_database_retry_after():
+    app_test = create_app()
+    transport = httpx.ASGITransport(app=app_test)
+
+    with (
+        patch("app.api.endpoints.is_retrieval_executor_ready", return_value=False),
+        patch(
+            "app.core.database.async_session_factory",
+            side_effect=RuntimeError("unrelated readiness failure"),
+        ),
+    ):
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/api/v1/ready")
+
+    assert response.status_code == 503
+    assert response.headers.get("retry-after") is None
+    assert response.json()["checks"]["database"] is False
+    assert "unrelated readiness failure" not in response.text
