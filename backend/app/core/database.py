@@ -6,6 +6,7 @@ from typing import AsyncGenerator, Optional
 from fastapi import HTTPException
 from sqlalchemy import event, inspect, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 
 try:
@@ -156,10 +157,20 @@ def _is_generic_connection_loss(exc: BaseException) -> bool:
     return False
 
 
+def _is_sqlalchemy_pool_timeout(exc: BaseException) -> bool:
+    """
+    Positively identifies SQLAlchemy QueuePool acquisition timeouts
+    (sqlalchemy.exc.TimeoutError) without misclassifying Python/asyncio TimeoutError
+    or generic SQLAlchemy errors as pool exhaustion.
+    """
+    return any(isinstance(cur, SQLAlchemyTimeoutError) for cur in _walk_exception_chain(exc))
+
+
 def classify_pg_timeout_exception(exc: BaseException) -> Optional[PgTimeoutClassification]:
     """
-    Maps PostgreSQL B1 lock/statement/idle-in-tx timeouts vs generic connection loss to
-    sanitized HTTP contracts. Never invents a SQLSTATE when the driver did not supply one.
+    Maps PostgreSQL B1 lock/statement/idle-in-tx timeouts, generic connection loss,
+    and SQLAlchemy pool acquisition exhaustion (#1E-E) to sanitized HTTP contracts.
+    Never invents a SQLSTATE when the driver did not supply one.
     """
     sqlstate = extract_pg_sqlstate(exc)
     if sqlstate == "55P03":
@@ -197,6 +208,15 @@ def classify_pg_timeout_exception(exc: BaseException) -> Optional[PgTimeoutClass
             sqlstate=sqlstate,
             retry_after="5",
             invalidate_connection=True,
+        )
+    if _is_sqlalchemy_pool_timeout(exc):
+        return PgTimeoutClassification(
+            status_code=503,
+            error_code="DATABASE_POOL_EXHAUSTED",
+            message="Database connection pool is exhausted; please retry shortly.",
+            sqlstate=sqlstate,
+            retry_after="5",
+            invalidate_connection=False,
         )
     return None
 

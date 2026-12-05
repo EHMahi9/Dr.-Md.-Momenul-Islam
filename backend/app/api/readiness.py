@@ -1,11 +1,13 @@
+import asyncio
 import os
 import hashlib
 import logging
-from typing import Tuple, Dict, Any
+from typing import Tuple, Dict, Any, Optional
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import (
+    READINESS_DB_TIMEOUT_SEC,
     is_external_llm_provider,
     is_production_environment,
     resolve_effective_generation_config,
@@ -31,6 +33,7 @@ async def check_readiness(
     embeddings_path: str,
     include_diagnostics: bool = False,
     retrieval_ready: bool = True,
+    db_timeout_sec: Optional[float] = READINESS_DB_TIMEOUT_SEC,
 ) -> Tuple[bool, Dict[str, Any]]:
     """
     Evaluates system readiness across DB, corpus manifest, embeddings, retrieval capability,
@@ -52,15 +55,19 @@ async def check_readiness(
         "viva_turns": False,
     }
 
-    # 1. Database connectivity
+    # 1. Database connectivity (bounded cleanly inside readiness probe timeout, no orphan tasks)
     try:
-        res = await db_session.execute(text("SELECT 1"))
+        if db_timeout_sec is not None and float(db_timeout_sec) > 0:
+            async with asyncio.timeout(float(db_timeout_sec)):
+                res = await db_session.execute(text("SELECT 1"))
+        else:
+            res = await db_session.execute(text("SELECT 1"))
         if res.scalar() == 1:
             checks["database"] = True
     except Exception as e:
-        logger.error(f"Readiness DB check failed: {e}")
+        logger.error("Readiness DB check failed (%s)", type(e).__name__)
         if include_diagnostics:
-            checks["database_diagnostic"] = str(e)
+            checks["database_diagnostic"] = type(e).__name__
         return False, {"status": "unhealthy", "checks": checks}
 
     # 2. Manifest integrity

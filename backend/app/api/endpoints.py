@@ -327,6 +327,7 @@ async def get_readiness_status(response: Response):
     generation / viva-turn availability (B41-P2-07, B41-P2-08, Petition #1B).
     """
     from app.api.readiness import check_readiness
+    from app.core.config import READINESS_DB_TIMEOUT_SEC
     from app.core.database import async_session_factory
     
     data_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data"))
@@ -349,13 +350,17 @@ async def get_readiness_status(response: Response):
                 manifest_p,
                 embeddings_p,
                 retrieval_ready=retrieval_ok,
+                db_timeout_sec=READINESS_DB_TIMEOUT_SEC,
             )
             if not is_ready:
                 response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+                if not details.get("checks", {}).get("database", False):
+                    response.headers["Retry-After"] = "5"
             return details
     except Exception as e:
-        logger.error(f"Readiness check exception: {e}")
+        logger.error("Readiness check exception (%s)", type(e).__name__)
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        response.headers["Retry-After"] = "5"
         return {
             "status": "unhealthy",
             "checks": {

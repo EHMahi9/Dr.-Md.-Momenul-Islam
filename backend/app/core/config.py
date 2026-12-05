@@ -241,6 +241,7 @@ DEFAULT_NONPROD_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 # Stage 3.2-B.4.20 Remediation #1E-B (Option B1) Approved Timeout Budget
 DB_CONNECT_TIMEOUT_SEC: float = 10.0
 DB_POOL_TIMEOUT_SEC: int = 10
+READINESS_DB_TIMEOUT_SEC: float = 2.5
 DB_COMMAND_TIMEOUT_SEC: float = 15.0
 PG_STATEMENT_TIMEOUT_MS: int = 10_000
 PG_LOCK_TIMEOUT_MS: int = 5_000
