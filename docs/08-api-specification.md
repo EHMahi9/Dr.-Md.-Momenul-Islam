@@ -407,13 +407,14 @@ If administrative endpoints are eventually required, they must be separately des
 
 ## 12. Conversation Endpoint
 
-Conversation history and persistence are currently **TO BE DECIDED** (FR-11, PR-05).
+Generic, user-facing conversation history and persistence remain **TO BE DECIDED** (FR-11, PR-05). This does not describe the implemented clinical-viva session endpoints (`/api/v1/sessions` and `/api/v1/sessions/{id}/turns`), which persist their session/turn/evaluation records under the approved RC retention policy.
 
-If conversation context is implemented:
-* The `conversation_id` field in the request will link related messages.
-* The exact persistence mechanism, retention policy, and dedicated endpoints remain **TO BE DECIDED**.
+For those viva records:
+* Preserve the existing eligibility rule: `expires_at <= now` or `created_at <= now - 30 days`; delete through bounded committed batches.
+* Preserve idempotency records for at least 30 days after `lease_expires_at`; active and in-grace records are not deleted.
+* Do not automatically purge orphaned candidates or `emergency_audits`; emergency-audit retention remains unresolved and separate.
 
-Do **not** create a large conversation API until the data model and privacy documents establish the requirement.
+This policy documents RC behavior; it does not authorize production promotion or establish a production retention guarantee. Do **not** create a larger conversation API until the data model and privacy documents separately establish the requirement.
 
 ---
 

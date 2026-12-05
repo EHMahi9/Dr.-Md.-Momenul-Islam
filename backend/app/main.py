@@ -594,10 +594,12 @@ class SlidingWindowRateLimitMiddleware:
 async def retention_purge_worker_loop(interval_sec: int = 3600):
     """
     Automated background worker running on a defined interval (default 3600s)
-    to purge expired candidate sessions older than 30 days while preserving
-    critical clinical audit logs (B41-P1-07, B41-P3-09, B42-P5-06).
+    to purge expired candidate sessions and idempotency records after their approved
+    30-day lease-expiry grace period, while preserving emergency audit records.
+    (B41-P1-07, B41-P3-09, B42-P5-06, #1E-D)
     """
     from app.core.database import async_session_factory
+    from app.services.idempotency_service import cleanup_expired_idempotency_records
     from app.services.session_service import purge_expired_sessions_atomic
     logger.info(f"Retention purge worker started with interval={interval_sec}s")
     try:
@@ -606,8 +608,13 @@ async def retention_purge_worker_loop(interval_sec: int = 3600):
             try:
                 async with async_session_factory() as db:
                     purged_count = await purge_expired_sessions_atomic(db)
-                    if purged_count > 0:
-                        logger.info(f"Retention purge worker successfully cleaned {purged_count} expired sessions")
+                    idempotency_purged_count = await cleanup_expired_idempotency_records(db)
+                    if purged_count > 0 or idempotency_purged_count > 0:
+                        logger.info(
+                            "Retention purge worker cleaned sessions=%d idempotency_records=%d",
+                            purged_count,
+                            idempotency_purged_count,
+                        )
             except Exception as e:
                 logger.error(f"Retention purge worker execution error: {e}", exc_info=True)
     except asyncio.CancelledError:

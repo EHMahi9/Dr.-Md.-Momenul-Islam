@@ -396,8 +396,8 @@ flowchart LR
 |---|---|---|
 | No unnecessary personal data collected | System does not request identifying information | PR-01, PR-02 |
 | Logs do not contain unnecessary health content | Log output does not expose user health questions | PR-04 |
-| No unauthorized persistent conversation data | Conversation data not stored unless approved | PR-05 |
-| Retention behavior follows documented policy | Data is expired/deleted per policy (once defined) | PR-05 |
+| No unauthorized persistent conversation data | Generic conversation data is not stored; the implemented viva session schema is limited to its documented clinical-viva purpose | PR-05 |
+| Retention behavior follows documented policy | Session/turn/evaluation records follow the existing 30-day eligibility rule; idempotency records observe the 30-day post-lease grace; orphaned candidates and emergency audits are retained | PR-05 |
 | Secrets not stored in application data | API keys are not in database records or knowledge-base metadata | PR-03, NFR-06 |
 
 ---

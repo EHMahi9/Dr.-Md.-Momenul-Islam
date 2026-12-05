@@ -39,7 +39,7 @@ except ImportError:
     )
 
 
-BASELINE_REVISION = "0001_initial_viva_schema"
+BASELINE_REVISION = "0002_retention_purge"
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 _ALEMBIC_INI_PATH = _BACKEND_DIR / "alembic.ini"
 _ALEMBIC_SCRIPT_DIR = _BACKEND_DIR / "alembic"
@@ -142,6 +142,8 @@ EXPECTED_SCHEMA_TABLES: tuple[ExpectedTableSpec, ...] = (
         ),
         indexes=(
             ExpectedIndexSpec("ix_candidate_sessions_candidate_id", ("candidate_id",), unique=False),
+            ExpectedIndexSpec("ix_candidate_sessions_created_at", ("created_at",), unique=False),
+            ExpectedIndexSpec("ix_candidate_sessions_expires_at", ("expires_at",), unique=False),
         ),
     ),
     ExpectedTableSpec(
@@ -260,6 +262,11 @@ EXPECTED_SCHEMA_TABLES: tuple[ExpectedTableSpec, ...] = (
             ExpectedIndexSpec(
                 "ix_idempotency_lookup",
                 ("candidate_id", "endpoint", "operation", "idempotency_key"),
+                unique=False,
+            ),
+            ExpectedIndexSpec(
+                "ix_idempotency_records_lease_expires_at",
+                ("lease_expires_at",),
                 unique=False,
             ),
         ),

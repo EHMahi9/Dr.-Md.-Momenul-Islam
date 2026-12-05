@@ -15,6 +15,8 @@ except ImportError:
 
 MAX_NONCE_LEN = 64
 MAX_IDEMPOTENCY_KEY_LEN = 128
+IDEMPOTENCY_RECORD_RETENTION_GRACE_DAYS = 30
+IDEMPOTENCY_RECORD_PURGE_BATCH_SIZE = 100
 
 
 def ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -175,6 +177,53 @@ async def cleanup_expired_nonces(
         else:
             await session.flush()
         return int(res.rowcount or 0)
+    except BaseException:
+        await session.rollback()
+        raise
+
+
+async def cleanup_expired_idempotency_records(
+    session: AsyncSession,
+    *,
+    now: Optional[datetime] = None,
+    batch_size: int = IDEMPOTENCY_RECORD_PURGE_BATCH_SIZE,
+) -> int:
+    """
+    Deletes idempotency records only after a minimum 30-day grace period following
+    lease_expires_at. Active and in-grace records are preserved. Each bounded batch
+    commits independently; PostgreSQL workers use FOR UPDATE SKIP LOCKED to avoid
+    contending for the same records. Repeated execution is safe.
+    """
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or not 1 <= batch_size <= 500:
+        raise ValueError("batch_size must be an integer between 1 and 500")
+    cutoff_now = ensure_utc(now) if now is not None else datetime.now(timezone.utc)
+    cutoff = cutoff_now - timedelta(days=IDEMPOTENCY_RECORD_RETENTION_GRACE_DAYS)
+    dialect_name = _get_dialect_name(session)
+    total_deleted = 0
+
+    try:
+        while True:
+            stmt = (
+                select(IdempotencyRecord.id)
+                .where(IdempotencyRecord.lease_expires_at <= cutoff)
+                .order_by(IdempotencyRecord.lease_expires_at, IdempotencyRecord.id)
+                .limit(batch_size)
+            )
+            if dialect_name == "postgresql":
+                stmt = stmt.with_for_update(skip_locked=True)
+
+            record_ids = [row[0] for row in (await session.execute(stmt)).all()]
+            if not record_ids:
+                break
+
+            result = await session.execute(
+                delete(IdempotencyRecord).where(IdempotencyRecord.id.in_(record_ids))
+            )
+            await session.commit()
+            total_deleted += int(result.rowcount or 0)
+
+        await session.commit()
+        return total_deleted
     except BaseException:
         await session.rollback()
         raise

@@ -671,14 +671,23 @@ async def delete_session_atomic(
         await session.flush()
     return True
 
-async def purge_expired_sessions_atomic(session: AsyncSession, retention_days: int = 30) -> int:
+async def purge_expired_sessions_atomic(
+    session: AsyncSession,
+    retention_days: int = 30,
+    *,
+    batch_size: int = 100,
+) -> int:
     """
-    Automated retention policy worker (B41-P1-07, B41-P3-09):
-    Purges expired sessions AND expired nonce ledger entries in a single atomic transaction.
-    Rolls back explicitly on BaseException (including asyncio.CancelledError) or Exception.
+    Purges sessions using bounded, independently committed batches while preserving
+    the existing expires_at OR 30-day created_at rule and audit SET NULL behavior.
+    PostgreSQL workers claim rows with FOR UPDATE SKIP LOCKED so concurrent workers
+    do not block on the same batch. A failed batch is rolled back without undoing
+    batches already committed. Expired nonce cleanup remains in the final transaction.
     """
     if isinstance(retention_days, bool) or not isinstance(retention_days, int) or retention_days < 0:
         raise ValueError("retention_days must be a non-negative integer")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or not 1 <= batch_size <= 500:
+        raise ValueError("batch_size must be an integer between 1 and 500")
     try:
         from app.services.idempotency_service import cleanup_expired_nonces
     except ImportError:
@@ -686,23 +695,58 @@ async def purge_expired_sessions_atomic(session: AsyncSession, retention_days: i
 
     now = datetime.now(timezone.utc)
     threshold = now - timedelta(days=retention_days)
+    dialect_name = session.get_bind().dialect.name
+    count = 0
     try:
-        stmt = (
-            select(CandidateSession)
-            .where(
-                (CandidateSession.expires_at <= now) |
-                (CandidateSession.created_at <= threshold)
+        while True:
+            expired_stmt = (
+                select(CandidateSession.id, CandidateSession.candidate_id)
+                .where(CandidateSession.expires_at <= now)
+                .order_by(CandidateSession.expires_at, CandidateSession.id)
+                .limit(batch_size)
             )
-        )
-        res = await session.execute(stmt)
-        sessions_to_purge = res.scalars().all()
-        count = 0
-        for s in sessions_to_purge:
-            deleted = await delete_session_atomic(
-                session, s.id, candidate_id=s.candidate_id, commit=False
-            )
-            if deleted:
-                count += 1
+            if dialect_name == "postgresql":
+                expired_stmt = expired_stmt.with_for_update(skip_locked=True)
+            expired_rows = (await session.execute(expired_stmt)).all()
+
+            remaining = batch_size - len(expired_rows)
+            aged_rows = []
+            if remaining > 0:
+                aged_stmt = select(CandidateSession.id, CandidateSession.candidate_id).where(
+                    CandidateSession.created_at <= threshold
+                )
+                expired_ids = [row[0] for row in expired_rows]
+                if expired_ids:
+                    aged_stmt = aged_stmt.where(CandidateSession.id.not_in(expired_ids))
+                aged_stmt = aged_stmt.order_by(
+                    CandidateSession.created_at,
+                    CandidateSession.id,
+                ).limit(remaining)
+                if dialect_name == "postgresql":
+                    aged_stmt = aged_stmt.with_for_update(skip_locked=True)
+                aged_rows = (await session.execute(aged_stmt)).all()
+
+            rows = [*expired_rows, *aged_rows]
+            if not rows:
+                break
+
+            batch_deleted = 0
+            for session_id, candidate_id in rows:
+                if await delete_session_atomic(
+                    session,
+                    session_id,
+                    candidate_id=candidate_id,
+                    commit=False,
+                ):
+                    batch_deleted += 1
+            await session.commit()
+            count += batch_deleted
+            if batch_deleted == 0:
+                raise RuntimeError(
+                    "Retention purge selected candidate sessions but deleted none; "
+                    "refusing to loop over the same batch"
+                )
+
         await cleanup_expired_nonces(session, now=now, commit=False)
         await session.commit()
         return count

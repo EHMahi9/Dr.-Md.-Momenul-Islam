@@ -3753,7 +3753,7 @@ async def test_package_5_nonce_lifecycle_replay_prevention_and_cleanup(tmp_path,
     Verifies Stage 3.2-B.4.20 Package 5 Pillar 3:
     - Unpurged expired nonces STILL trigger NONCE_REPLAY_ATTACK (fail closed).
     - cleanup_expired_nonces() and purge_expired_sessions_atomic() delete only expired nonces/sessions
-      and preserve active nonces/sessions in a single atomic transaction.
+      and preserve active nonces/sessions; session deletion commits in bounded batches.
     - Completed replays on both /sessions and /turns consume their fresh X-Nonce so replay headers
       cannot be reused across requests.
     - Concurrent check_and_register_nonce() races map cleanly to NONCE_REPLAY_ATTACK (zero 500s).
@@ -4021,7 +4021,7 @@ async def test_package_5_r1_blockers_and_reconciliations(monkeypatch, retrieval_
     - P5-BLOCKER-03: SQL-level candidate-scoped conditional delete_session_atomic & no-match inspection.
     - P5-BLOCKER-04: Timeout 410 response version matches actual persisted DB version even when request version is stale.
     - P5-R1: COMPLETED + response_payload=None rejected by schema CHECK, finalizer guard, and endpoint fail-closed path.
-    - P5-R3: purge_expired_sessions_atomic rolls back cleanly on asyncio.CancelledError (BaseException).
+    - P5-R3: purge_expired_sessions_atomic commits bounded batches independently, so a CancelledError during final nonce cleanup rolls back only that final transaction.
     """
     import asyncio
     import httpx
@@ -4282,10 +4282,21 @@ async def test_package_5_r1_blockers_and_reconciliations(monkeypatch, retrieval_
     async with async_session_factory() as db:
         assert (await db.execute(select(CandidateSession).where(CandidateSession.process_generation_id == "gen-corrupt-noop"))).scalars().all() == []
 
-    # 7. P5-R3: purge_expired_sessions_atomic rolls back batch deletions cleanly on CancelledError
+    # 7. P5-R3: bounded batches commit independently; CancelledError during the final nonce
+    # cleanup rolls back only that final transaction and does not resurrect committed batches.
     async with async_session_factory() as db:
         s_purge_keep = await create_session(db, cand_id, "gen-purge-cancel", commit=True)
         s_purge_keep_id = str(s_purge_keep.id)
+        expired_nonce_hex = hashlib.sha256(b"p5r3-cancel-nonce").hexdigest()
+        expired_nonce_id = str(uuid.uuid4())
+        db.add(
+            NonceLedger(
+                id=expired_nonce_id,
+                candidate_id=cand_id,
+                nonce_hex=expired_nonce_hex,
+                expires_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+            )
+        )
         await db.execute(
             text("UPDATE candidate_sessions SET expires_at = :t WHERE id = :sid"),
             {"t": datetime.now(timezone.utc) - timedelta(hours=1), "sid": s_purge_keep_id},
@@ -4293,15 +4304,23 @@ async def test_package_5_r1_blockers_and_reconciliations(monkeypatch, retrieval_
         await db.commit()
 
         async def cancel_cleanup(*args, **kwargs):
-            raise asyncio.CancelledError("purge cancelled mid-batch")
+            raise asyncio.CancelledError("purge cancelled during nonce cleanup")
 
         monkeypatch.setattr(idem_svc, "cleanup_expired_nonces", cancel_cleanup)
         with pytest.raises(asyncio.CancelledError):
             await purge_expired_sessions_atomic(db)
 
         monkeypatch.undo()
-        still_there = (await db.execute(select(CandidateSession).where(CandidateSession.id == s_purge_keep_id))).scalar_one_or_none()
-        assert still_there is not None
+
+    async with async_session_factory() as db:
+        # The session batch committed before cancellation, so the expired session stays deleted.
+        assert (
+            await db.execute(select(CandidateSession).where(CandidateSession.id == s_purge_keep_id))
+        ).scalar_one_or_none() is None
+        # The cancelled final nonce transaction rolled back, so the expired nonce remains.
+        assert (
+            await db.execute(select(NonceLedger).where(NonceLedger.id == expired_nonce_id))
+        ).scalar_one_or_none() is not None
 
 
 @pytest.mark.asyncio

@@ -53,6 +53,7 @@ try:
         acquire_or_query_lease_in_tx,
         check_and_register_nonce,
         check_and_register_nonce_in_tx,
+        cleanup_expired_idempotency_records,
         cleanup_expired_nonces,
         finalize_idempotency_in_tx,
     )
@@ -94,6 +95,7 @@ except ImportError:
         acquire_or_query_lease_in_tx,
         check_and_register_nonce,
         check_and_register_nonce_in_tx,
+        cleanup_expired_idempotency_records,
         cleanup_expired_nonces,
         finalize_idempotency_in_tx,
     )
@@ -1037,7 +1039,7 @@ async def test_pg_live_full_http_lifecycle_and_timeout_persistence(pg_db):
                 timed_out_row = (await db.execute(select(CandidateSession).where(CandidateSession.id == sess_id))).scalar_one()
                 assert timed_out_row.session_state == "TERMINATED_TIMEOUT"
 
-                # 7. Purge expired sessions + expired nonces atomically in live PostgreSQL
+                # 7. Purge expired sessions in bounded batches and clean expired nonces in live PostgreSQL
                 timed_out_row.expires_at = datetime.now(timezone.utc) - timedelta(days=31)
                 db.add(
                     NonceLedger(
@@ -1062,3 +1064,92 @@ async def test_pg_live_full_http_lifecycle_and_timeout_persistence(pg_db):
             app.dependency_overrides[get_db] = prev_db_override
         else:
             app.dependency_overrides.pop(get_db, None)
+
+
+@pytest.mark.asyncio
+async def test_pg_retention_batches_skip_locked_and_preserve_idempotency_grace(pg_db):
+    session_factory, _, _ = pg_db
+    now = datetime.now(timezone.utc)
+    candidate_id = str(uuid.uuid4())
+    locked_session_id = str(uuid.uuid4())
+    next_session_id = str(uuid.uuid4())
+    active_session_id = str(uuid.uuid4())
+
+    async with session_factory() as db:
+        db.add(Candidate(id=candidate_id, external_id=f"retention-pg-{uuid.uuid4().hex[:8]}", status="ACTIVE"))
+        db.add_all([
+            CandidateSession(
+                id=locked_session_id, candidate_id=candidate_id, session_state="TERMINATED",
+                turn_counter=0, process_generation_id=str(uuid.uuid4()), version=1, idle_ttl_sec=900,
+                created_at=now - timedelta(days=1), expires_at=now - timedelta(days=3), last_activity_at=now,
+            ),
+            CandidateSession(
+                id=next_session_id, candidate_id=candidate_id, session_state="TERMINATED",
+                turn_counter=0, process_generation_id=str(uuid.uuid4()), version=1, idle_ttl_sec=900,
+                created_at=now - timedelta(days=1), expires_at=now - timedelta(days=2), last_activity_at=now,
+            ),
+            CandidateSession(
+                id=active_session_id, candidate_id=candidate_id, session_state="ACTIVE",
+                turn_counter=0, process_generation_id=str(uuid.uuid4()), version=1, idle_ttl_sec=900,
+                created_at=now, expires_at=now + timedelta(days=1), last_activity_at=now,
+            ),
+        ])
+        await db.commit()
+
+    lock_session = session_factory()
+    await lock_session.execute(
+        select(CandidateSession.id)
+        .where(CandidateSession.id == locked_session_id)
+        .with_for_update()
+    )
+    async with session_factory() as purge_session:
+        assert await purge_expired_sessions_atomic(purge_session, retention_days=30, batch_size=1) == 1
+    async with session_factory() as verify_session:
+        assert (await verify_session.execute(select(CandidateSession.id).where(CandidateSession.id == locked_session_id))).scalar_one_or_none() == locked_session_id
+        assert (await verify_session.execute(select(CandidateSession.id).where(CandidateSession.id == next_session_id))).scalar_one_or_none() is None
+    await lock_session.rollback()
+    await lock_session.close()
+
+    async with session_factory() as purge_session:
+        assert await purge_expired_sessions_atomic(purge_session, retention_days=30, batch_size=1) == 1
+        assert await purge_expired_sessions_atomic(purge_session, retention_days=30, batch_size=1) == 0
+
+    def record(key: str, lease_expires_at: datetime, status: str) -> IdempotencyRecord:
+        return IdempotencyRecord(
+            id=str(uuid.uuid4()), candidate_id=str(uuid.uuid4()), endpoint="/api/v1/sessions",
+            operation="CREATE_SESSION", idempotency_key=key, canonical_request_hash="b" * 64,
+            status=status, owner_lease_token=str(uuid.uuid4()), epoch=1, lease_expires_at=lease_expires_at,
+            response_payload={"ok": True} if status == "COMPLETED" else None,
+            created_at=now - timedelta(days=50), updated_at=now - timedelta(days=50),
+        )
+
+    locked_record = record("pg-stale-locked", now - timedelta(days=40), "COMPLETED")
+    stale_records = [
+        record("pg-stale-35d", now - timedelta(days=35), "COMPLETED"),
+        record("pg-stale-31d", now - timedelta(days=31), "CLAIMED"),
+        record("pg-stale-boundary", now - timedelta(days=30), "COMPLETED"),
+    ]
+    in_grace_record = record("pg-in-grace", now - timedelta(days=29), "COMPLETED")
+    active_record = record("pg-active", now + timedelta(minutes=5), "CLAIMED")
+    async with session_factory() as db:
+        db.add_all([locked_record, *stale_records, in_grace_record, active_record])
+        await db.commit()
+
+    lock_idempotency = session_factory()
+    await lock_idempotency.execute(
+        select(IdempotencyRecord.id)
+        .where(IdempotencyRecord.id == locked_record.id)
+        .with_for_update()
+    )
+    async with session_factory() as cleanup_session:
+        # Three unlocked expired rows are cleaned; the first stale row is skipped while locked.
+        assert await cleanup_expired_idempotency_records(cleanup_session, now=now, batch_size=1) == 3
+    async with session_factory() as verify_session:
+        remaining_ids = set((await verify_session.execute(select(IdempotencyRecord.id))).scalars().all())
+        assert remaining_ids == {locked_record.id, in_grace_record.id, active_record.id}
+    await lock_idempotency.rollback()
+    await lock_idempotency.close()
+
+    async with session_factory() as cleanup_session:
+        assert await cleanup_expired_idempotency_records(cleanup_session, now=now, batch_size=1) == 1
+        assert await cleanup_expired_idempotency_records(cleanup_session, now=now, batch_size=1) == 0

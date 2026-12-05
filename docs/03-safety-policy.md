@@ -272,7 +272,7 @@ Health questions may contain sensitive information. The following privacy-safety
 | Document any stored conversation data | REQUIRED |
 | Define retention policies before production use | REQUIRED |
 
-Exact privacy and retention details are defined in the [Requirements Specification (Section 9)](./02-requirements.md) and will be expanded in later documentation.
+The RC application-session and idempotency retention behavior is recorded in the [Requirements Specification (Section 9)](./02-requirements.md) and [retention/backup/restore runbook](./operations/retention-backup-restore-runbook.md). Emergency audit records remain separate from session PII retention and are not automatically purged; no clinical-audit retention period is assigned here. These engineering policies do not constitute production approval or a service guarantee.
 
 ---
 

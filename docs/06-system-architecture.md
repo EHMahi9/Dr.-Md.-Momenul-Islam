@@ -330,8 +330,12 @@ flowchart LR
 
 | Item | Status |
 |---|---|
-| Exact persistence technology (SQLite is a candidate) | **TO BE DECIDED** |
-| Conversation storage and retention policy | **TO BE DECIDED** (PR-05) |
+| Production application persistence | PostgreSQL with Alembic-managed schema and fail-closed startup verification (#1E-C) |
+| Non-production/test persistence | SQLite bootstrap remains supported; auth/idempotency SQLite sidecars remain outside Alembic |
+| Candidate session/turn/evaluation retention | Existing 30-day eligibility semantics, purged in bounded committed batches |
+| Idempotency-record retention | Minimum 30-day grace after `lease_expires_at`; active/in-grace records retained |
+| Emergency-audit retention | Separate from session PII; no automatic purge and retention period remains unresolved |
+| Generic conversation-history persistence (FR-11) | **TO BE DECIDED**; no user-facing long-term history implied by viva sessions |
 
 ---
 
@@ -708,8 +712,8 @@ The following are **OUT OF SCOPE** for this architecture unless the [Project Cha
 | LLM provider / model | §9 | TO BE DECIDED |
 | Production system prompt | §9 | TO BE DECIDED |
 | Response validation rule set | §10 | TO BE DECIDED |
-| Exact persistence technology | §12 | TO BE DECIDED |
-| Conversation retention policy | §12 | TO BE DECIDED |
+| Exact persistence technology | §12 | PostgreSQL + Alembic for the application schema; SQLite remains a non-production/test bootstrap |
+| Conversation retention policy | §12 | Clinical-viva session and idempotency RC policy defined; generic conversation history **TO BE DECIDED** |
 | Fallback message wording | §15 | TO BE DECIDED |
 | Authentication mechanism | §20 | TO BE DECIDED |
 | Deployment platform | §20 | TO BE DECIDED |

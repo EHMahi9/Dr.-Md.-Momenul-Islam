@@ -26,8 +26,8 @@ class CandidateSession(Base):
     process_generation_id = Column(String(36), nullable=False)
     version = Column(Integer, default=1, nullable=False)
     idle_ttl_sec = Column(Integer, default=900, server_default="900", nullable=False)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
-    expires_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
     last_activity_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
     candidate = relationship("Candidate", back_populates="sessions")
@@ -87,7 +87,7 @@ class IdempotencyRecord(Base):
     status = Column(String(32), nullable=False, default="CLAIMED") # CLAIMED, COMPLETED
     owner_lease_token = Column(String(36), nullable=False)
     epoch = Column(Integer, default=1, nullable=False)
-    lease_expires_at = Column(DateTime(timezone=True), nullable=False)
+    lease_expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
     response_payload = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
