@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import (
+    FROZEN_NHS_CORPUS_MANIFEST_SHA256,
     READINESS_DB_TIMEOUT_SEC,
     is_external_llm_provider,
     is_production_environment,
@@ -34,6 +35,8 @@ async def check_readiness(
     include_diagnostics: bool = False,
     retrieval_ready: bool = True,
     db_timeout_sec: Optional[float] = READINESS_DB_TIMEOUT_SEC,
+    nhs_manifest_path: Optional[str] = None,
+    active_manifest_sha256: Optional[str] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     """
     Evaluates system readiness across DB, corpus manifest, embeddings, retrieval capability,
@@ -116,7 +119,35 @@ async def check_readiness(
         logger.error("Embeddings file missing")
         return False, {"status": "unhealthy", "checks": checks}
 
-    # 4. Retrieval runtime capability
+    # 4. Retrieval runtime & approved NHS corpus manifest integrity
+    resolved_nhs_path = os.path.abspath(
+        nhs_manifest_path or os.environ.get("CORPUS_MANIFEST_PATH") or settings.CORPUS_MANIFEST_PATH
+    )
+    if not os.path.exists(resolved_nhs_path):
+        logger.error("Approved NHS corpus manifest missing")
+        if include_diagnostics:
+            checks["manifest_diagnostic"] = "Approved NHS corpus manifest missing"
+        return False, {"status": "unhealthy", "checks": checks}
+    try:
+        with open(resolved_nhs_path, "rb") as nf:
+            nhs_sha = hashlib.sha256(nf.read()).hexdigest().lower()
+        if nhs_sha != FROZEN_NHS_CORPUS_MANIFEST_SHA256:
+            logger.error("Approved NHS corpus manifest digest mismatch: got %s", nhs_sha)
+            checks["manifest"] = False
+            if include_diagnostics:
+                checks["manifest_diagnostic"] = "Approved NHS corpus manifest digest mismatch"
+            return False, {"status": "unhealthy", "checks": checks}
+    except Exception as e:
+        logger.error("Error reading approved NHS corpus manifest (%s)", type(e).__name__)
+        checks["manifest"] = False
+        return False, {"status": "unhealthy", "checks": checks}
+
+    if active_manifest_sha256 is not None and active_manifest_sha256.strip().lower() != FROZEN_NHS_CORPUS_MANIFEST_SHA256:
+        logger.error("Active retrieval service loaded unexpected NHS manifest digest")
+        if include_diagnostics:
+            checks["retrieval_diagnostic"] = "Active retrieval manifest digest mismatch"
+        return False, {"status": "unhealthy", "checks": checks}
+
     checks["retrieval"] = bool(retrieval_ready)
     if not checks["retrieval"]:
         logger.error("Retrieval service unavailable or draining")

@@ -87,6 +87,11 @@ class MockLLMProvider(BaseLLMProvider):
         self.latency_ms = latency_ms
 
     def complete(self, request: LLMRequest) -> LLMResponse:
+        from app.core.config import is_production_environment
+        if is_production_environment():
+            raise RuntimeError(
+                "MOCK_PROVIDER_FORBIDDEN_IN_PRODUCTION: MockLLMProvider cannot execute in production."
+            )
         if self.fail:
             return LLMResponse(
                 raw_text="",
@@ -113,7 +118,8 @@ class MockLLMProvider(BaseLLMProvider):
         return "mock"
 
     def is_available(self) -> bool:
-        return True
+        from app.core.config import is_production_environment
+        return not is_production_environment()
 
 
 class OpenAICompatibleProvider(BaseLLMProvider):
@@ -284,6 +290,11 @@ def create_llm_provider(provider_type: str = "disabled") -> BaseLLMProvider:
     Defaults to DisabledLLMProvider for security.
     """
     if provider_type == "mock":
+        from app.core.config import is_production_environment
+        if is_production_environment():
+            raise RuntimeError(
+                "MOCK_PROVIDER_FORBIDDEN_IN_PRODUCTION: LLM_PROVIDER='mock' is strictly prohibited in production."
+            )
         return MockLLMProvider()
     elif provider_type in ["openai_compatible", "libertai", "real"]:
         return OpenAICompatibleProvider()

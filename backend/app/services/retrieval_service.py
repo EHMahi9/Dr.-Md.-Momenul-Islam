@@ -4,6 +4,7 @@ This service encapsulates the frozen experimental retrieval candidate.
 """
 
 from abc import ABC, abstractmethod
+import hashlib
 from typing import List, Dict, Any, Tuple, Optional
 import json
 import os
@@ -15,7 +16,7 @@ except ImportError:
     SentenceTransformer = None
     CrossEncoder = None
 
-from app.core.config import settings, is_production_environment
+from app.core.config import FROZEN_NHS_CORPUS_MANIFEST_SHA256, settings, is_production_environment
 from app.schemas.api_models import RetrievedEvidenceChunk
 
 # Track A Unicode-Safe Procedural Normalization (Frozen Candidate)
@@ -199,61 +200,119 @@ class BaseRetrievalService(ABC):
         """Return total chunks indexed."""
         pass
 
-def _verify_hf_snapshot_safety(model_name_or_path: str) -> Optional[str]:
+APPROVED_HF_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
+    "intfloat/multilingual-e5-small": {
+        "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+        "files": {
+            "1_Pooling/config.json": "987f7a67a38fa564c849bb5d277c52ab9088a84368fc0be31a354125aebb12a0",
+            "config.json": "69137736cab8b8903a07fe8afaafdda25aac55415a12a55d1bffa9f581abf959",
+            "model.safetensors": "1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477",
+            "modules.json": "c6e29747481e8b5dd2b58401966aeac910de39092f90cda9a704b1545f902b04",
+            "sentence_bert_config.json": "948201d8329907aae938fa62f9ceeed53f5694dacc2b87b9f3b78b37ee986529",
+            "sentencepiece.bpe.model": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+            "special_tokens_map.json": "d05497f1da52c5e09554c0cd874037a083e1dc1b9cfd48034d1c717f1afc07a7",
+            "tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+            "tokenizer_config.json": "a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b",
+        },
+    },
+    "BAAI/bge-reranker-v2-m3": {
+        "revision": "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e",
+        "files": {
+            "config.json": "13dcd6c31d9fec9d1d8e158702072f62d7fa7d312a64b9fe057bec9a08cfe41a",
+            "model.safetensors": "d9e3e081faff1eefb84019509b2f5558fd74c1a05a2c7db22f74174fcedb5286",
+            "sentencepiece.bpe.model": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+            "special_tokens_map.json": "8c785abebea9ae3257b61681b4e6fd8365ceafde980c21970d001e834cf10835",
+            "tokenizer.json": "69564b696052886ed0ac63fa393e928384e0f8caada38c1f4864a9bfbf379c15",
+            "tokenizer_config.json": "7e4c1cc848840aeccdd763458c18dd525eb0f795c992e00ebe9c28554e7db2d4",
+        },
+    },
+}
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _resolve_approved_snapshot_dir(model_name_or_path: str) -> Tuple[str, Optional[str], Optional[Dict[str, str]]]:
+    """Resolves the exact approved local snapshot path and expected SHA-256 manifest, failing closed if absent."""
+    if os.path.isdir(model_name_or_path):
+        return model_name_or_path, None, None
+
+    spec = APPROVED_HF_MODEL_SPECS.get(model_name_or_path)
+    if spec is None:
+        raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Unapproved model identifier '{model_name_or_path}'")
+
+    approved_rev = spec["revision"]
+    hub_root = os.environ.get("HF_HUB_CACHE") or os.path.join(
+        os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")),
+        "hub",
+    )
+    snap_dir = os.path.join(hub_root, f"models--{model_name_or_path.replace('/', '--')}", "snapshots", approved_rev)
+    if not os.path.isdir(snap_dir):
+        raise RuntimeError(
+            f"SECURITY_MODEL_CHECK_FAILED: Approved local snapshot missing for {model_name_or_path} "
+            f"(revision={approved_rev})"
+        )
+    return snap_dir, approved_rev, spec["files"]
+
+
+def _verify_hf_snapshot_safety(model_name_or_path: str) -> str:
     """
     Validates local HuggingFace model snapshot contents before loading:
+    - Refuses unapproved model IDs or missing exact approved snapshot revision (no silent remote fetch).
     - Refuses any custom Python modules (*.py) and enforces built-in sentence_transformers.models.* entries
       in modules.json (mitigates PYSEC-2026-4164 / CVE-2026-68770).
     - Requires model.safetensors and refuses pickle weight checkpoints (.bin/.pt/.pth/.pkl/.ckpt)
       (mitigates GHSA-53q9-r3pm-6pq6 and GHSA-63cw-57p8-fm3p).
-    Returns pinned snapshot revision hex if found in local cache, else None.
+    - Verifies exact SHA-256 digests of every load-affecting weight, config, and tokenizer artifact.
+    Returns verified local snapshot directory path.
     """
-    snapshot_dirs: List[str] = []
-    pinned_rev: Optional[str] = None
-    if os.path.isdir(model_name_or_path):
-        snapshot_dirs.append(model_name_or_path)
-    else:
-        hub_root = os.environ.get("HF_HUB_CACHE") or os.path.join(
-            os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")),
-            "hub",
-        )
-        repo_dir = os.path.join(hub_root, f"models--{model_name_or_path.replace('/', '--')}", "snapshots")
-        if os.path.isdir(repo_dir):
-            candidates = sorted(
-                d for d in os.listdir(repo_dir)
-                if os.path.isdir(os.path.join(repo_dir, d))
-            )
-            if candidates:
-                pinned_rev = candidates[-1]
-                snapshot_dirs.append(os.path.join(repo_dir, pinned_rev))
+    snap_dir, _approved_rev, expected_files = _resolve_approved_snapshot_dir(model_name_or_path)
 
-    for snap_dir in snapshot_dirs:
-        has_safetensors = False
-        for root, _dirs, files in os.walk(snap_dir):
-            for fname in files:
-                low = fname.lower()
-                if low.endswith(".py"):
-                    raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Disallowed Python file '{fname}' in model snapshot")
-                if low.endswith((".bin", ".pt", ".pth", ".pkl", ".pickle", ".ckpt")):
-                    raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Disallowed pickle checkpoint '{fname}' in model snapshot")
-                if low.endswith(".safetensors"):
-                    has_safetensors = True
-        if not has_safetensors:
-            raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Missing safetensors weights in snapshot for {model_name_or_path}")
+    has_safetensors = False
+    for _root, _dirs, files in os.walk(snap_dir):
+        for fname in files:
+            low = fname.lower()
+            if low.endswith(".py"):
+                raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Disallowed Python file '{fname}' in model snapshot")
+            if low.endswith((".bin", ".pt", ".pth", ".pkl", ".pickle", ".ckpt")):
+                raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Disallowed pickle checkpoint '{fname}' in model snapshot")
+            if low.endswith(".safetensors"):
+                has_safetensors = True
+    if not has_safetensors:
+        raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Missing safetensors weights in snapshot for {model_name_or_path}")
 
-        modules_path = os.path.join(snap_dir, "modules.json")
-        if os.path.isfile(modules_path):
-            with open(modules_path, "r", encoding="utf-8") as mf:
-                modules_cfg = json.load(mf)
-            if not isinstance(modules_cfg, list):
-                raise RuntimeError("SECURITY_MODEL_CHECK_FAILED: Invalid modules.json structure")
-            for mod in modules_cfg:
-                mod_type = mod.get("type", "") if isinstance(mod, dict) else ""
-                if not isinstance(mod_type, str) or not mod_type.startswith("sentence_transformers.models."):
-                    raise RuntimeError(
-                        f"SECURITY_MODEL_CHECK_FAILED: Untrusted module class '{mod_type}' in modules.json"
-                    )
-    return pinned_rev
+    modules_path = os.path.join(snap_dir, "modules.json")
+    if os.path.isfile(modules_path):
+        with open(modules_path, "r", encoding="utf-8") as mf:
+            modules_cfg = json.load(mf)
+        if not isinstance(modules_cfg, list):
+            raise RuntimeError("SECURITY_MODEL_CHECK_FAILED: Invalid modules.json structure")
+        for mod in modules_cfg:
+            mod_type = mod.get("type", "") if isinstance(mod, dict) else ""
+            if not isinstance(mod_type, str) or not mod_type.startswith("sentence_transformers.models."):
+                raise RuntimeError(
+                    f"SECURITY_MODEL_CHECK_FAILED: Untrusted module class '{mod_type}' in modules.json"
+                )
+
+    if expected_files is not None:
+        for rel_path, expected_sha in expected_files.items():
+            full_path = os.path.join(snap_dir, rel_path)
+            if not os.path.isfile(full_path):
+                raise RuntimeError(
+                    f"SECURITY_MODEL_CHECK_FAILED: Required model file '{rel_path}' missing in {model_name_or_path}"
+                )
+            actual_sha = _sha256_file(full_path)
+            if actual_sha != expected_sha:
+                raise RuntimeError(
+                    f"SECURITY_MODEL_CHECK_FAILED: Digest mismatch for '{rel_path}' in {model_name_or_path}"
+                )
+
+    return snap_dir
 
 
 class FrozenDualAnchorRetrievalService(BaseRetrievalService):
@@ -267,11 +326,23 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
     def __init__(self):
         print(f"[RetrievalService] Initializing {settings.RETRIEVAL_STRATEGY} with active candidate: {settings.ACTIVE_RETRIEVAL_CANDIDATE}...")
         
-        # 1. Load Corpus
-        if not os.path.exists(settings.CORPUS_MANIFEST_PATH):
-            raise FileNotFoundError(f"Corpus manifest missing at: {settings.CORPUS_MANIFEST_PATH}")
-            
-        with open(settings.CORPUS_MANIFEST_PATH, "r", encoding="utf-8") as f:
+        # 1. Load & Verify Approved NHS Corpus Manifest (fail closed on path or digest mismatch)
+        manifest_path = os.path.abspath(
+            os.environ.get("CORPUS_MANIFEST_PATH") or settings.CORPUS_MANIFEST_PATH
+        )
+        if not os.path.exists(manifest_path):
+            raise FileNotFoundError(f"Corpus manifest missing at: {manifest_path}")
+
+        manifest_sha256 = _sha256_file(manifest_path)
+        if manifest_sha256 != FROZEN_NHS_CORPUS_MANIFEST_SHA256:
+            raise RuntimeError(
+                f"APPROVED_CORPUS_MANIFEST_MISMATCH: Corpus manifest digest {manifest_sha256} does not match "
+                f"approved digest {FROZEN_NHS_CORPUS_MANIFEST_SHA256}"
+            )
+        self.manifest_path = manifest_path
+        self.manifest_sha256 = manifest_sha256
+
+        with open(manifest_path, "r", encoding="utf-8") as f:
             self.chunks = json.load(f)
             
         self.chunks_by_id = {c["chunk_id"]: c for c in self.chunks}
@@ -285,20 +356,16 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
                 "are unavailable in production environment; refusing silent downgrade."
             )
 
-        offline_only = os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes")
-
         if SentenceTransformer is not None:
             print(f"[RetrievalService] Loading dense model: {settings.DENSE_MODEL_NAME}...")
-            dense_rev = _verify_hf_snapshot_safety(settings.DENSE_MODEL_NAME)
-            st_kwargs: Dict[str, Any] = {
-                "device": "cpu",
-                "trust_remote_code": False,
-                "local_files_only": offline_only,
-                "model_kwargs": {"use_safetensors": True},
-            }
-            if dense_rev is not None:
-                st_kwargs["revision"] = dense_rev
-            self.dense_model = SentenceTransformer(settings.DENSE_MODEL_NAME, **st_kwargs)
+            dense_snap_dir = _verify_hf_snapshot_safety(settings.DENSE_MODEL_NAME)
+            self.dense_model = SentenceTransformer(
+                dense_snap_dir,
+                device="cpu",
+                trust_remote_code=False,
+                local_files_only=True,
+                model_kwargs={"use_safetensors": True},
+            )
         else:
             print("[RetrievalService] WARNING: Using non-clinical test/dev fallback dense encoder (sentence_transformers unavailable).")
             class _DevFallbackDenseModel:
@@ -315,17 +382,15 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
 
         if CrossEncoder is not None:
             print(f"[RetrievalService] Loading cross-encoder: {settings.RERANKER_MODEL_NAME}...")
-            rerank_rev = _verify_hf_snapshot_safety(settings.RERANKER_MODEL_NAME)
-            ce_kwargs: Dict[str, Any] = {
-                "device": "cpu",
-                "max_length": 512,
-                "trust_remote_code": False,
-                "local_files_only": offline_only,
-                "automodel_args": {"use_safetensors": True},
-            }
-            if rerank_rev is not None:
-                ce_kwargs["revision"] = rerank_rev
-            self.reranker = CrossEncoder(settings.RERANKER_MODEL_NAME, **ce_kwargs)
+            rerank_snap_dir = _verify_hf_snapshot_safety(settings.RERANKER_MODEL_NAME)
+            self.reranker = CrossEncoder(
+                rerank_snap_dir,
+                device="cpu",
+                max_length=512,
+                trust_remote_code=False,
+                local_files_only=True,
+                automodel_args={"use_safetensors": True},
+            )
         else:
             print("[RetrievalService] WARNING: Using non-clinical test/dev fallback cross-encoder (sentence_transformers unavailable).")
             class _DevFallbackCrossEncoder:
@@ -357,6 +422,9 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
         
     def get_chunk_count(self) -> int:
         return len(self.chunks)
+
+    def get_manifest_sha256(self) -> str:
+        return self.manifest_sha256
         
     def retrieve(self, query: str, top_k: int = 5) -> Tuple[str, List[RetrievedEvidenceChunk]]:
         # Step 1: Normalization (Promoted Candidate B)

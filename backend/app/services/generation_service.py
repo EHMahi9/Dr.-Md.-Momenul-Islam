@@ -10,6 +10,7 @@ In Phase 6D:
 
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional, Tuple
+import os
 import re
 import logging
 
@@ -134,7 +135,16 @@ class GroundedGenerationService(BaseGenerationService):
         self.validator = validator or OutputValidator()
 
     def is_generation_enabled(self) -> bool:
-        return settings.GENERATION_ENABLED and self.provider.is_available()
+        from app.core.config import is_production_environment, resolve_effective_generation_config
+        from app.services.llm_provider import MockLLMProvider
+
+        if is_production_environment() and isinstance(self.provider, MockLLMProvider):
+            return False
+        gen_enabled, eff_provider, _, _ = resolve_effective_generation_config()
+        if is_production_environment() and eff_provider == "mock":
+            return False
+        effective_flag = gen_enabled if os.environ.get("GENERATION_ENABLED") is not None else settings.GENERATION_ENABLED
+        return bool(effective_flag) and self.provider.is_available()
 
     def assess_safety(self, query: str, evidence: List[RetrievedEvidenceChunk]) -> GenerationSafetyState:
         """
@@ -447,8 +457,19 @@ _generation_service_instance: Optional[BaseGenerationService] = None
 
 def get_generation_service() -> BaseGenerationService:
     global _generation_service_instance
+    from app.core.config import is_production_environment, resolve_effective_generation_config
+    from app.services.llm_provider import DisabledLLMProvider, MockLLMProvider
+
+    if _generation_service_instance is not None and is_production_environment():
+        if isinstance(getattr(_generation_service_instance, "provider", None), MockLLMProvider):
+            _generation_service_instance = None
+
     if _generation_service_instance is None:
-        _generation_service_instance = GroundedGenerationService()
+        _, eff_provider, _, _ = resolve_effective_generation_config()
+        if is_production_environment() and eff_provider == "mock":
+            _generation_service_instance = GroundedGenerationService(provider=DisabledLLMProvider())
+        else:
+            _generation_service_instance = GroundedGenerationService()
     return _generation_service_instance
 
 _viva_generation_service_instance: Optional[BaseGenerationService] = None

@@ -333,12 +333,18 @@ async def get_readiness_status(response: Response):
     data_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data"))
     manifest_p = os.path.join(data_dir, "dr_momenul_surgical_corpus_manifest.json")
     embeddings_p = os.path.join(data_dir, "dr_momenul_surgical_embeddings.npy")
+    nhs_manifest_p = os.path.abspath(
+        os.environ.get("CORPUS_MANIFEST_PATH") or settings.ACTIVE_CORPUS_MANIFEST_PATH
+    )
 
     retrieval_ok = False
+    active_nhs_manifest_sha256: Optional[str] = None
     if is_retrieval_executor_ready():
         try:
             svc = get_retrieval_service()
             retrieval_ok = svc is not None and svc.get_chunk_count() > 0
+            if svc is not None and hasattr(svc, "get_manifest_sha256"):
+                active_nhs_manifest_sha256 = svc.get_manifest_sha256()
         except Exception as exc:
             logger.error("Readiness retrieval singleton check failed: %s", exc)
             retrieval_ok = False
@@ -351,6 +357,8 @@ async def get_readiness_status(response: Response):
                 embeddings_p,
                 retrieval_ready=retrieval_ok,
                 db_timeout_sec=READINESS_DB_TIMEOUT_SEC,
+                nhs_manifest_path=nhs_manifest_p,
+                active_manifest_sha256=active_nhs_manifest_sha256,
             )
             if not is_ready:
                 response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
@@ -784,12 +792,22 @@ async def _enforce_b1_generation_policy(
     db: Optional[AsyncSession] = None,
     route_name: str,
 ) -> None:
-    """Rejects external multi-retry LLM execution under Option B1 before retrieval or TX retention."""
+    """Rejects external multi-retry LLM execution and production mock providers before retrieval or TX retention."""
     try:
         validate_b1_transaction_generation_policy()
-    except RuntimeError:
+    except RuntimeError as exc:
         if db is not None:
             await safe_rollback_and_invalidate(db)
+        msg = str(exc)
+        if msg.startswith("MOCK_PROVIDER_FORBIDDEN_IN_PRODUCTION"):
+            logger.warning("Blocked mock LLM generation in production on %s", route_name)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "MOCK_PROVIDER_FORBIDDEN_IN_PRODUCTION",
+                    "message": "Mock LLM provider is strictly prohibited in production environments.",
+                },
+            )
         logger.warning("Blocked external LLM generation under Option B1 on %s", route_name)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1262,14 +1280,20 @@ async def execute_viva_turn_endpoint(
 
     # B49-P2.3-08: Explicit transaction guarantee: rollback on any unhandled pipeline exception
     try:
-        # Guard: Generation service availability in production (ARCH-P3-06)
-        if not generation_service.is_generation_enabled():
-            from app.core.config import is_production_environment
-            if is_production_environment():
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Generation service is disabled or unavailable in production environment"
-                )
+        # Guard: Generation service availability and production fixture/mock prohibition (ARCH-P3-06, #1F Blocker A)
+        from app.core.config import is_production_environment
+        from app.services.generation_service import DeterministicVivaGenerationFixture
+        from app.services.llm_provider import MockLLMProvider
+
+        if is_production_environment() and (
+            not generation_service.is_generation_enabled()
+            or isinstance(generation_service, DeterministicVivaGenerationFixture)
+            or isinstance(getattr(generation_service, "provider", None), MockLLMProvider)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Generation service is disabled or unavailable in production environment"
+            )
 
         # 6. Real Assessment Pipeline: retrieve frozen corpus evidence & validate (B42-P5-04, ARCH-P3-06)
         from app.services.output_validator import (

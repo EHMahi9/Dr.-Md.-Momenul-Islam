@@ -249,6 +249,7 @@ PG_IDLE_IN_TX_TIMEOUT_MS: int = 100_000
 B1_VIVA_IDEMPOTENCY_LEASE_SEC: int = 120
 B1_RETRIEVAL_TIMEOUT_SEC: float = 75.0
 B1_NON_EXTERNAL_LLM_PROVIDERS: FrozenSet[str] = frozenset({"", "disabled", "mock"})
+FROZEN_NHS_CORPUS_MANIFEST_SHA256: str = "44d0602f730d6460e6fefa431bd5c09005b48ce92b47d02832532e5868d4aa58"
 SUPPORTED_DB_SSL_MODES: Tuple[str, ...] = (
     "disable",
     "allow",
@@ -790,6 +791,10 @@ def validate_b1_transaction_generation_policy() -> None:
         )
 
     gen_enabled, eff_provider, _timeout_sec, _max_retries = resolve_effective_generation_config()
+    if is_production_environment() and eff_provider == "mock":
+        raise RuntimeError(
+            "MOCK_PROVIDER_FORBIDDEN_IN_PRODUCTION: LLM_PROVIDER='mock' is strictly prohibited in production environments."
+        )
     if gen_enabled and is_external_llm_provider(eff_provider):
         raise RuntimeError(
             "B1_EXTERNAL_GENERATION_FORBIDDEN: External LLM generation is disabled under Option B1 "

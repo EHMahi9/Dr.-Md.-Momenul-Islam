@@ -75,6 +75,26 @@ def _extract_payload_too_large(exc: BaseException) -> Optional[_PayloadTooLargeE
     return None
 
 
+def _compat_or_legacy_error(
+    *,
+    path: str,
+    status_code: int,
+    compat_code: str,
+    compat_message: str,
+    legacy_detail: str,
+    headers: Optional[Dict[str, str]] = None,
+) -> JSONResponse:
+    """Returns §8.1 error JSON for `/api/query` while preserving legacy `{"detail": ...}` for `/api/v1/*`."""
+    if path == "/api/query":
+        return make_compat_error_response(
+            status_code=status_code,
+            code=compat_code,
+            message=compat_message,
+            headers=headers,
+        )
+    return JSONResponse(status_code=status_code, content={"detail": legacy_detail}, headers=headers)
+
+
 def _validate_framing_headers(
     headers: List[Tuple[bytes, bytes]],
     max_body_bytes: int,
@@ -99,85 +119,115 @@ def _validate_framing_headers(
             te_values.append(v)
 
     if len(cl_values) > 1:
-        return JSONResponse(
+        return _compat_or_legacy_error(
+            path=path,
             status_code=400,
-            content={"detail": "DUPLICATE_CONTENT_LENGTH_HEADER: Multiple Content-Length headers are prohibited."},
+            compat_code="invalid_request",
+            compat_message="Multiple Content-Length headers are prohibited.",
+            legacy_detail="DUPLICATE_CONTENT_LENGTH_HEADER: Multiple Content-Length headers are prohibited.",
         )
 
     if cl_values and te_values:
-        return JSONResponse(
+        return _compat_or_legacy_error(
+            path=path,
             status_code=400,
-            content={"detail": "CONFLICTING_LENGTH_AND_TRANSFER_ENCODING: Ambiguous HTTP framing rejected."},
+            compat_code="invalid_request",
+            compat_message="Conflicting Content-Length and Transfer-Encoding headers are prohibited.",
+            legacy_detail="CONFLICTING_LENGTH_AND_TRANSFER_ENCODING: Ambiguous HTTP framing rejected.",
         )
 
     if te_values:
         codings: List[str] = []
         for raw_te in te_values:
             if len(raw_te) > 128:
-                return JSONResponse(
+                return _compat_or_legacy_error(
+                    path=path,
                     status_code=400,
-                    content={"detail": "INVALID_TRANSFER_ENCODING_HEADER: Transfer-Encoding header exceeds maximum length."},
+                    compat_code="invalid_request",
+                    compat_message="Transfer-Encoding header exceeds maximum length.",
+                    legacy_detail="INVALID_TRANSFER_ENCODING_HEADER: Transfer-Encoding header exceeds maximum length.",
                 )
             try:
                 te_str = raw_te.decode("ascii", errors="strict")
             except UnicodeDecodeError:
-                return JSONResponse(
+                return _compat_or_legacy_error(
+                    path=path,
                     status_code=400,
-                    content={"detail": "INVALID_TRANSFER_ENCODING_HEADER: Non-ASCII Transfer-Encoding rejected."},
+                    compat_code="invalid_request",
+                    compat_message="Non-ASCII Transfer-Encoding header rejected.",
+                    legacy_detail="INVALID_TRANSFER_ENCODING_HEADER: Non-ASCII Transfer-Encoding rejected.",
                 )
             parts = [p.strip().lower() for p in te_str.split(",") if p.strip()]
             if not parts:
-                return JSONResponse(
+                return _compat_or_legacy_error(
+                    path=path,
                     status_code=400,
-                    content={"detail": "INVALID_TRANSFER_ENCODING_HEADER: Empty Transfer-Encoding header rejected."},
+                    compat_code="invalid_request",
+                    compat_message="Empty Transfer-Encoding header rejected.",
+                    legacy_detail="INVALID_TRANSFER_ENCODING_HEADER: Empty Transfer-Encoding header rejected.",
                 )
             codings.extend(parts)
         if codings != ["chunked"]:
-            return JSONResponse(
+            return _compat_or_legacy_error(
+                path=path,
                 status_code=400,
-                content={"detail": "UNSUPPORTED_TRANSFER_ENCODING: Only single 'chunked' encoding is accepted."},
+                compat_code="invalid_request",
+                compat_message="Only single 'chunked' Transfer-Encoding is accepted.",
+                legacy_detail="UNSUPPORTED_TRANSFER_ENCODING: Only single 'chunked' encoding is accepted.",
             )
 
     if cl_values:
         if len(cl_values[0]) > 64:
-            return JSONResponse(
+            return _compat_or_legacy_error(
+                path=path,
                 status_code=400,
-                content={"detail": "INVALID_CONTENT_LENGTH_HEADER: Content-Length header exceeds maximum length."},
+                compat_code="invalid_request",
+                compat_message="Content-Length header exceeds maximum length.",
+                legacy_detail="INVALID_CONTENT_LENGTH_HEADER: Content-Length header exceeds maximum length.",
             )
         try:
             cl_raw = cl_values[0].decode("ascii", errors="strict").strip(" \t")
         except UnicodeDecodeError:
-            return JSONResponse(
+            return _compat_or_legacy_error(
+                path=path,
                 status_code=400,
-                content={"detail": "INVALID_CONTENT_LENGTH_HEADER: Non-ASCII Content-Length rejected."},
+                compat_code="invalid_request",
+                compat_message="Non-ASCII Content-Length header rejected.",
+                legacy_detail="INVALID_CONTENT_LENGTH_HEADER: Non-ASCII Content-Length rejected.",
             )
         if not cl_raw or not (cl_raw.isascii() and cl_raw.isdigit()):
-            return JSONResponse(
+            return _compat_or_legacy_error(
+                path=path,
                 status_code=400,
-                content={"detail": "INVALID_CONTENT_LENGTH_HEADER: Content-Length must be a non-negative integer."},
+                compat_code="invalid_request",
+                compat_message="Content-Length must be a non-negative integer.",
+                legacy_detail="INVALID_CONTENT_LENGTH_HEADER: Content-Length must be a non-negative integer.",
             )
         if len(cl_raw) > 20:
-            return JSONResponse(
+            return _compat_or_legacy_error(
+                path=path,
                 status_code=400,
-                content={"detail": "INVALID_CONTENT_LENGTH_HEADER: Content-Length digit count exceeds 64-bit bound."},
+                compat_code="invalid_request",
+                compat_message="Content-Length digit count exceeds 64-bit bound.",
+                legacy_detail="INVALID_CONTENT_LENGTH_HEADER: Content-Length digit count exceeds 64-bit bound.",
             )
         try:
             declared_len = int(cl_raw)
         except (ValueError, OverflowError):
-            return JSONResponse(
+            return _compat_or_legacy_error(
+                path=path,
                 status_code=400,
-                content={"detail": "INVALID_CONTENT_LENGTH_HEADER: Unparseable integer Content-Length rejected."},
+                compat_code="invalid_request",
+                compat_message="Unparseable Content-Length header rejected.",
+                legacy_detail="INVALID_CONTENT_LENGTH_HEADER: Unparseable integer Content-Length rejected.",
             )
         if declared_len > max_body_bytes:
-            if path == "/api/query":
-                return make_compat_error_response(
-                    status_code=413,
-                    code="message_too_long",
-                    message=f"Request payload ({declared_len} bytes) exceeds {max_body_bytes} byte limit.",
-                )
-            return JSONResponse(
+            return _compat_or_legacy_error(
+                path=path,
                 status_code=413,
-                content={"detail": f"PAYLOAD_TOO_LARGE: Content-Length {declared_len} exceeds {max_body_bytes} byte (128 KiB) limit."},
+                compat_code="message_too_long",
+                compat_message=f"Request payload ({declared_len} bytes) exceeds {max_body_bytes} byte limit.",
+                legacy_detail=f"PAYLOAD_TOO_LARGE: Content-Length {declared_len} exceeds {max_body_bytes} byte (128 KiB) limit.",
             )
 
     return None
@@ -572,9 +622,12 @@ class SlidingWindowRateLimitMiddleware:
             allowed, limit, remaining, retry_after = self._evaluate_request(scope)
         except Exception as exc:
             logger.error("Rate limiter internal failure (failing closed): %s", exc, exc_info=True)
-            resp = JSONResponse(
+            resp = _compat_or_legacy_error(
+                path=scope.get("path", ""),
                 status_code=503,
-                content={"detail": "RATE_LIMITER_UNAVAILABLE: Request blocked due to rate-limiter backend error."},
+                compat_code="service_unavailable",
+                compat_message="Service temporarily unavailable due to rate-limiter backend error.",
+                legacy_detail="RATE_LIMITER_UNAVAILABLE: Request blocked due to rate-limiter backend error.",
             )
             await resp(scope, receive, send)
             return
@@ -911,6 +964,19 @@ def create_app(
 
     @app_instance.exception_handler(StarletteHTTPException)
     async def custom_http_exception_handler(request: Request, exc: StarletteHTTPException):
+        if request.url.path == "/api/query":
+            code = "invalid_request" if exc.status_code == 400 else "internal_error"
+            if exc.status_code == 413:
+                code = "message_too_long"
+            elif exc.status_code == 429:
+                code = "rate_limited"
+            elif exc.status_code == 503:
+                code = "service_unavailable"
+            return make_compat_error_response(
+                status_code=exc.status_code,
+                code=code,
+                message=str(exc.detail) if exc.status_code < 500 else "Service unavailable.",
+            )
         return await http_exception_handler(request, exc)
 
     @app_instance.exception_handler(RequestValidationError)
@@ -959,9 +1025,12 @@ def create_app(
             type(exc).__name__,
             _redact_sensitive_text(str(exc)),
         )
-        return JSONResponse(
+        return _compat_or_legacy_error(
+            path=request.url.path,
             status_code=500,
-            content={"detail": "INTERNAL_SERVER_ERROR: An unexpected internal error occurred."},
+            compat_code="internal_error",
+            compat_message="An unexpected internal error occurred.",
+            legacy_detail="INTERNAL_SERVER_ERROR: An unexpected internal error occurred.",
         )
 
     # Configure Package 4 & #1C Security Middlewares (LIFO order -> outermost last):

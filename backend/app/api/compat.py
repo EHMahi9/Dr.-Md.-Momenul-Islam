@@ -14,7 +14,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 
 from app.api.endpoints import is_retrieval_executor_ready, run_bounded_retrieval
-from app.core.config import is_production_environment, resolve_effective_generation_config
+from app.core.config import (
+    FROZEN_NHS_CORPUS_MANIFEST_SHA256,
+    is_production_environment,
+    resolve_effective_generation_config,
+)
 from app.schemas.api_models import (
     QueryIntentCategory,
     RetrievalOutcomeState,
@@ -69,30 +73,83 @@ def make_compat_error_response(
     )
 
 
-def _extract_extractive_summary(evidence: List[RetrievedEvidenceChunk], max_chunks: int = 2) -> str:
+def _select_grounded_evidence(
+    evidence: List[RetrievedEvidenceChunk],
+    *,
+    max_chunks: int = 2,
+    min_score: float = 0.35,
+) -> List[RetrievedEvidenceChunk]:
     """
-    Constructs a strictly extractive evidence summary verbatim from approved retrieved NHS passages
-    without invoking an external LLM or fabricating medical claims.
+    Selects only independently relevant, same-condition clinical chunks that directly support the answer.
+    Prevents unrelated lower-ranked passages (e.g., cross-condition noise at score 0.11) from
+    entering the extractive answer or cited `sources[]`.
+    """
+    if not evidence:
+        return []
+    anchor = evidence[0]
+    if anchor.rerank_score < min_score or not (anchor.text or "").strip():
+        return []
+
+    selected: List[RetrievedEvidenceChunk] = [anchor]
+    seen_cids = {anchor.chunk_id}
+    for chunk in evidence[1:]:
+        if len(selected) >= max_chunks:
+            break
+        if chunk.chunk_id in seen_cids:
+            continue
+        if chunk.parent_source_id != anchor.parent_source_id:
+            continue
+        if chunk.rerank_score < min_score:
+            continue
+        if not (chunk.text or "").strip():
+            continue
+        selected.append(chunk)
+        seen_cids.add(chunk.chunk_id)
+    return selected
+
+
+def _extract_context_preserving_snippet(raw_text: str, max_chars: int = 450) -> str:
+    """Extracts complete sentences/clauses from retrieved passage text without mid-word truncation."""
+    normalized = " ".join(ln.strip() for ln in re.split(r"\n+", raw_text.strip()) if ln.strip())
+    if len(normalized) <= max_chars:
+        return normalized
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", normalized) if s.strip()]
+    picked: List[str] = []
+    total = 0
+    for sent in sentences:
+        sep = 1 if picked else 0
+        if total + sep + len(sent) <= max_chars:
+            picked.append(sent)
+            total += sep + len(sent)
+        else:
+            break
+    if picked:
+        return " ".join(picked)
+    cut = normalized[: max_chars - 3].rsplit(" ", 1)[0].rstrip()
+    return f"{cut}..." if cut else normalized[: max_chars - 3] + "..."
+
+
+def _extract_extractive_summary(selected_evidence: List[RetrievedEvidenceChunk]) -> str:
+    """
+    Constructs a strictly extractive evidence summary verbatim from selected, relevance-verified NHS
+    passages without invoking an external LLM or fabricating medical claims.
     """
     excerpts: List[str] = []
-    for chunk in evidence[:max_chunks]:
+    for idx, chunk in enumerate(selected_evidence, start=1):
         raw_text = (chunk.text or "").strip()
         if not raw_text:
             continue
-        lines = [ln.strip() for ln in re.split(r"\n+", raw_text) if ln.strip()]
-        snippet = " ".join(lines[:3])
-        if len(snippet) > 420:
-            snippet = snippet[:417].rstrip() + "..."
-        excerpts.append(f"[{chunk.rank}] {chunk.source_title} ({chunk.chunk_id}): {snippet}")
+        snippet = _extract_context_preserving_snippet(raw_text)
+        excerpts.append(f"[{idx}] {chunk.source_title} ({chunk.chunk_id}): {snippet}")
     return "\n\n".join(excerpts)
 
 
-def _format_sources(evidence: List[RetrievedEvidenceChunk]) -> List[Dict[str, Any]]:
-    """Maps retrieved evidence chunks into `docs/08-api-specification.md` §5.2 source schema."""
+def _format_sources(selected_evidence: List[RetrievedEvidenceChunk]) -> List[Dict[str, Any]]:
+    """Maps strictly selected/cited evidence chunks into `docs/08-api-specification.md` §5.2 source schema."""
     sources: List[Dict[str, Any]] = []
-    for chunk in evidence:
+    for idx, chunk in enumerate(selected_evidence, start=1):
         sources.append({
-            "source_id": f"src_{chunk.rank:03d}",
+            "source_id": f"src_{idx:03d}",
             "title": chunk.source_title,
             "publisher": "NHS England",
             "url": chunk.source_url,
@@ -293,6 +350,9 @@ def compat_health(request: Request) -> Response:
         retrieval_service = override() if override is not None else get_retrieval_service()
         if retrieval_service is None or retrieval_service.get_chunk_count() <= 0:
             return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"status": "unavailable"})
+        if hasattr(retrieval_service, "get_manifest_sha256"):
+            if retrieval_service.get_manifest_sha256().strip().lower() != FROZEN_NHS_CORPUS_MANIFEST_SHA256:
+                return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"status": "unavailable"})
     except Exception:
         logger.warning("Compatibility health check failed: retrieval service unavailable")
         return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"status": "unavailable"})
@@ -302,7 +362,6 @@ def compat_health(request: Request) -> Response:
 @compat_router.post("/query", tags=["Compatibility"])
 async def compat_query(
     request: Request,
-    retrieval_service: BaseRetrievalService = Depends(get_retrieval_service),
     qu_service: QueryUnderstandingService = Depends(get_query_understanding_service),
     gen_service: BaseGenerationService = Depends(get_generation_service),
 ) -> Response:
@@ -395,9 +454,8 @@ async def compat_query(
 
     # 2. Enforce Option B1 / production provider guardrails
     gen_enabled, eff_provider, _, _ = resolve_effective_generation_config()
-    if gen_enabled and (
-        eff_provider not in ("disabled", "mock")
-        or (is_production_environment() and eff_provider == "mock")
+    if (is_production_environment() and eff_provider == "mock") or (
+        gen_enabled and eff_provider not in ("disabled", "mock")
     ):
         return make_compat_error_response(
             request_id=request_id,
@@ -406,8 +464,17 @@ async def compat_query(
             message="Generation provider configuration is disabled or unavailable in this service mode.",
         )
 
-    # 3. Knowledge retrieval via bounded executor (BE-05)
+    # 3. Resolve retrieval service & execute bounded retrieval only AFTER safety clears (BE-05)
     try:
+        override = request.app.dependency_overrides.get(get_retrieval_service)
+        retrieval_service = override() if override is not None else get_retrieval_service()
+        if retrieval_service is None or retrieval_service.get_chunk_count() <= 0:
+            return make_compat_error_response(
+                request_id=request_id,
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="service_unavailable",
+                message="The knowledge retrieval service is temporarily unavailable. Please try again later.",
+            )
         _norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_message, top_k=5)
     except HTTPException as exc:
         if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
@@ -459,8 +526,9 @@ async def compat_query(
         )
 
     # 5. Grounded extractive evidence-only success response (§5)
-    extractive_body = _extract_extractive_summary(evidence)
-    if not extractive_body:
+    selected_evidence = _select_grounded_evidence(evidence, max_chunks=2, min_score=0.35)
+    extractive_body = _extract_extractive_summary(selected_evidence)
+    if not selected_evidence or not extractive_body:
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content=_build_insufficient_evidence_payload(
@@ -469,7 +537,7 @@ async def compat_query(
             ),
         )
 
-    sources = _format_sources(evidence)
+    sources = _format_sources(selected_evidence)
     if response_language == "bn":
         answer = (
             "অনুমোদিত এনএইচএস (NHS) তথ্যভান্ডার থেকে প্রাপ্ত প্রাসঙ্গিক নির্দেশনা (উদ্ধৃত অংশ):\n\n"
@@ -481,6 +549,7 @@ async def compat_query(
             else "উপলব্ধ তথ্যের আত্মবিশ্বাস মাঝারি স্তরের; সঠিক মূল্যায়নের জন্য চিকিৎসকের পরামর্শ নিন।"
         )
         prof_care = "উপসর্গ অব্যাহত থাকলে, বাড়তে থাকলে বা উদ্বেগজনক মনে হলে অনুগ্রহ করে যোগ্য স্বাস্থ্যসেবা পেশাদারের পরামর্শ নিন।"
+        payload_language = "mixed" if re.search(r"[A-Za-z]{3,}", extractive_body) else "bn"
     else:
         answer = (
             "Relevant clinical guidance retrieved from approved NHS England sources (evidence-only excerpts):\n\n"
@@ -492,6 +561,7 @@ async def compat_query(
             else "Retrieved evidence has moderate confidence and may require clinical context. This system cannot provide a diagnosis."
         )
         prof_care = "If symptoms persist, worsen, or cause concern, please consult a qualified healthcare professional."
+        payload_language = "en"
 
     urgency_level = (
         "professional_consultation"
@@ -504,7 +574,7 @@ async def compat_query(
         content={
             "request_id": request_id,
             "status": "success",
-            "language": response_language,
+            "language": payload_language,
             "response": {
                 "answer": answer,
                 "uncertainty": uncertainty,

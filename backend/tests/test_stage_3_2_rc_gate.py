@@ -34,12 +34,17 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.api.readiness import check_readiness
+from app.core.auth import create_candidate_token
 from app.core.config import resolve_database_config
-from app.core.database import configure_engine_options
+from app.core.database import configure_engine_options, get_db
 from app.main import SlidingWindowRateLimiter, create_app
+from app.models.schema import Base, Candidate
 from app.schemas.api_models import RetrievedEvidenceChunk
+from app.services.llm_provider import MockLLMProvider, create_llm_provider
 from app.services.retrieval_service import (
+    APPROVED_HF_MODEL_SPECS,
     BaseRetrievalService,
+    FrozenDualAnchorRetrievalService,
     _verify_hf_snapshot_safety,
     get_retrieval_service,
 )
@@ -78,6 +83,80 @@ class _DeterministicCompatRetrieval(BaseRetrievalService):
                     raw_dense_score=0.12,
                     lexical_overlap=0.05,
                 )
+            ]
+        if "mixed_burn" in low:
+            # Mirrors baseline parity_0_21_4 burn probe: rank-2 cross-condition noise (0.1097)
+            # and low-score same-doc chunk (0.1087) must be excluded from both answer and sources[].
+            return query.lower(), [
+                RetrievedEvidenceChunk(
+                    rank=1,
+                    chunk_id="DOC-NHS-005-HYB-001",
+                    parent_source_id="DOC-NHS-005",
+                    source_title="Burns and scalds",
+                    source_url="https://www.nhs.uk/conditions/burns-and-scalds/",
+                    text="Cool the burn immediately with cool or lukewarm running water for 20 to 30 minutes.",
+                    rerank_score=1.0,
+                    raw_dense_score=0.92,
+                    lexical_overlap=0.77,
+                ),
+                RetrievedEvidenceChunk(
+                    rank=2,
+                    chunk_id="DOC-NHS-017-HYB-003",
+                    parent_source_id="DOC-NHS-017",
+                    source_title="Allergic rhinitis",
+                    source_url="https://www.nhs.uk/conditions/allergic-rhinitis/",
+                    text="Sneezing and itchy nose pollen avoidance advice.",
+                    rerank_score=0.1097,
+                    raw_dense_score=0.84,
+                    lexical_overlap=0.66,
+                ),
+                RetrievedEvidenceChunk(
+                    rank=3,
+                    chunk_id="DOC-NHS-005-HYB-004",
+                    parent_source_id="DOC-NHS-005",
+                    source_title="Burns and scalds",
+                    source_url="https://www.nhs.uk/conditions/burns-and-scalds/",
+                    text="Secondary low-relevance burns passage.",
+                    rerank_score=0.1087,
+                    raw_dense_score=0.86,
+                    lexical_overlap=0.44,
+                ),
+            ]
+        if "multi_cut" in low:
+            return query.lower(), [
+                RetrievedEvidenceChunk(
+                    rank=1,
+                    chunk_id="DOC-NHS-006-HYB-005",
+                    parent_source_id="DOC-NHS-006",
+                    source_title="Cuts and grazes",
+                    source_url="https://www.nhs.uk/conditions/cuts-and-grazes/",
+                    text="Apply firm pressure with a clean dressing to stop bleeding.",
+                    rerank_score=0.96,
+                    raw_dense_score=0.88,
+                    lexical_overlap=0.63,
+                ),
+                RetrievedEvidenceChunk(
+                    rank=2,
+                    chunk_id="DOC-NHS-006-HYB-001",
+                    parent_source_id="DOC-NHS-006",
+                    source_title="Cuts and grazes",
+                    source_url="https://www.nhs.uk/conditions/cuts-and-grazes/",
+                    text="Clean the wound carefully under drinking water before dressing.",
+                    rerank_score=0.92,
+                    raw_dense_score=0.87,
+                    lexical_overlap=0.45,
+                ),
+                RetrievedEvidenceChunk(
+                    rank=3,
+                    chunk_id="DOC-NHS-017-HYB-001",
+                    parent_source_id="DOC-NHS-017",
+                    source_title="Allergic rhinitis",
+                    source_url="https://www.nhs.uk/conditions/allergic-rhinitis/",
+                    text="Unrelated allergic rhinitis passage.",
+                    rerank_score=0.80,
+                    raw_dense_score=0.50,
+                    lexical_overlap=0.10,
+                ),
             ]
         return query.lower(), [
             RetrievedEvidenceChunk(
@@ -200,7 +279,53 @@ async def test_f1_compat_health_and_query_contract():
             assert src["publisher"] == "NHS England"
             assert r_ok.headers.get("cache-control") == "no-store"
 
-            # 6. Retrieval failure maps to §8.1 502 upstream_error
+            # 6. Mixed-relevance & multi-chunk grounding + Bangla language label check
+            r_mixed = await client.post("/api/query", json={"message": "mixed_burn cool water"})
+            assert r_mixed.status_code == 200
+            jm = r_mixed.json()
+            assert jm["status"] == "success"
+            assert [s["chunk_id"] for s in jm["response"]["sources"]] == ["DOC-NHS-005-HYB-001"]
+            assert "allergic rhinitis" not in jm["response"]["answer"].lower()
+            assert "secondary low-relevance" not in jm["response"]["answer"].lower()
+
+            r_multi = await client.post("/api/query", json={"message": "multi_cut stop bleeding"})
+            assert r_multi.status_code == 200
+            jmc = r_multi.json()
+            assert [s["chunk_id"] for s in jmc["response"]["sources"]] == [
+                "DOC-NHS-006-HYB-005",
+                "DOC-NHS-006-HYB-001",
+            ]
+            assert "clean the wound" in jmc["response"]["answer"].lower()
+            assert "allergic rhinitis" not in jmc["response"]["answer"].lower()
+
+            r_bn = await client.post("/api/query", json={"message": "হাত পুড়ে গেলে ঠান্ডা পানি?", "language": "bn"})
+            assert r_bn.status_code == 200
+            jbn = r_bn.json()
+            assert jbn["status"] == "success"
+            assert jbn["language"] == "mixed"
+
+            # 7. Safety query succeeds BEFORE retrieval even when get_retrieval_service raises
+            def _broken_retrieval():
+                raise RuntimeError("retrieval unavailable")
+
+            app.dependency_overrides[get_retrieval_service] = _broken_retrieval
+            r_safe_unavail = await client.post(
+                "/api/query", json={"message": "I am having severe chest pain and cannot breathe"}
+            )
+            assert r_safe_unavail.status_code == 200
+            assert r_safe_unavail.json()["status"] == "safety_response"
+            assert r_safe_unavail.json()["response"]["sources"] == []
+
+            # While clinical non-safety query fails closed with §8.1 502/503 when retrieval init fails
+            r_clin_unavail = await client.post(
+                "/api/query", json={"message": "How to treat a burn with cool running water?"}
+            )
+            assert r_clin_unavail.status_code == 502
+            assert r_clin_unavail.json()["status"] == "error"
+            assert r_clin_unavail.json()["error"]["code"] == "upstream_error"
+            app.dependency_overrides[get_retrieval_service] = lambda: _DeterministicCompatRetrieval()
+
+            # 8. Retrieval failure maps to §8.1 502 upstream_error
             with patch("app.api.compat.run_bounded_retrieval", side_effect=RuntimeError("db://secret:pw@host")):
                 r_err = await client.post("/api/query", json={"message": "How to treat a burn with cool running water?"})
             assert r_err.status_code == 502
@@ -442,7 +567,49 @@ asyncio.run(run_check())
 
 
 def test_f1_hf_snapshot_safety_gate(tmp_path: Path):
-    """Verifies `_verify_hf_snapshot_safety` blocks custom .py plugins, pickle weights, and tampered modules.json."""
+    """
+    Verifies `_verify_hf_snapshot_safety` binds strictly to exact approved revisions and file digests,
+    rejecting missing approved revisions (no remote fallback), altered files, `.py` files, custom
+    `modules.json` classes, and pickle checkpoints.
+    """
+    # 1. Exact approved cache revisions pass full digest verification when cache is present
+    hub_root = os.environ.get("HF_HUB_CACHE") or os.path.join(
+        os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")),
+        "hub",
+    )
+    if os.path.isdir(os.path.join(hub_root, "models--intfloat--multilingual-e5-small")):
+        e5_dir = _verify_hf_snapshot_safety("intfloat/multilingual-e5-small")
+        assert e5_dir.endswith(APPROVED_HF_MODEL_SPECS["intfloat/multilingual-e5-small"]["revision"])
+        bge_dir = _verify_hf_snapshot_safety("BAAI/bge-reranker-v2-m3")
+        assert bge_dir.endswith(APPROVED_HF_MODEL_SPECS["BAAI/bge-reranker-v2-m3"]["revision"])
+
+    # 2. Missing approved revision fails closed even if another revision dir exists (no remote fetch)
+    fake_hub = tmp_path / "hub"
+    alt_snap = fake_hub / "models--intfloat--multilingual-e5-small" / "snapshots" / "ffffffffffffffffffffffffffffffffffffffff"
+    alt_snap.mkdir(parents=True)
+    (alt_snap / "model.safetensors").write_bytes(b"rogue")
+    with patch.dict(os.environ, {"HF_HUB_CACHE": str(fake_hub)}, clear=False):
+        os.environ.pop("HF_HUB_OFFLINE", None)
+        with pytest.raises(RuntimeError, match="Approved local snapshot missing"):
+            _verify_hf_snapshot_safety("intfloat/multilingual-e5-small")
+
+    # 3. Altered load-affecting file inside approved revision dir fails SHA-256 verification
+    approved_rev = APPROVED_HF_MODEL_SPECS["BAAI/bge-reranker-v2-m3"]["revision"]
+    tampered_snap = fake_hub / "models--BAAI--bge-reranker-v2-m3" / "snapshots" / approved_rev
+    tampered_snap.mkdir(parents=True)
+    for rel in APPROVED_HF_MODEL_SPECS["BAAI/bge-reranker-v2-m3"]["files"]:
+        p = tampered_snap / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"tampered")
+    with patch.dict(os.environ, {"HF_HUB_CACHE": str(fake_hub)}, clear=False):
+        with pytest.raises(RuntimeError, match="Digest mismatch"):
+            _verify_hf_snapshot_safety("BAAI/bge-reranker-v2-m3")
+
+    # 4. Rejects unapproved model ID
+    with pytest.raises(RuntimeError, match="Unapproved model identifier"):
+        _verify_hf_snapshot_safety("evil/unapproved-model")
+
+    # 5. Directory-level checks: rejects .py, custom modules.json, and pickle weights
     safe_dir = tmp_path / "safe_snap"
     safe_dir.mkdir()
     (safe_dir / "model.safetensors").write_bytes(b"safe")
@@ -452,7 +619,6 @@ def test_f1_hf_snapshot_safety_gate(tmp_path: Path):
     )
     _verify_hf_snapshot_safety(str(safe_dir))
 
-    # Rejects arbitrary .py inside snapshot (PYSEC-2026-4164 defense-in-depth)
     py_dir = tmp_path / "py_snap"
     py_dir.mkdir()
     (py_dir / "model.safetensors").write_bytes(b"safe")
@@ -460,7 +626,6 @@ def test_f1_hf_snapshot_safety_gate(tmp_path: Path):
     with pytest.raises(RuntimeError, match="Disallowed Python file"):
         _verify_hf_snapshot_safety(str(py_dir))
 
-    # Rejects custom module class in modules.json
     mod_dir = tmp_path / "mod_snap"
     mod_dir.mkdir()
     (mod_dir / "model.safetensors").write_bytes(b"safe")
@@ -471,9 +636,229 @@ def test_f1_hf_snapshot_safety_gate(tmp_path: Path):
     with pytest.raises(RuntimeError, match="Untrusted module class"):
         _verify_hf_snapshot_safety(str(mod_dir))
 
-    # Rejects pickle .bin/.pt weights
     bin_dir = tmp_path / "bin_snap"
     bin_dir.mkdir()
     (bin_dir / "pytorch_model.bin").write_bytes(b"pickle")
     with pytest.raises(RuntimeError, match="Disallowed pickle checkpoint"):
         _verify_hf_snapshot_safety(str(bin_dir))
+
+
+@pytest.mark.asyncio
+async def test_f1_unexpected_nhs_manifest_rejected_by_loader_and_readiness(tmp_path: Path):
+    """Negative test: an unexpected active NHS manifest fails retrieval load and causes readiness to fail closed."""
+    rogue_manifest = tmp_path / "rogue_nhs_manifest.json"
+    rogue_manifest.write_text(
+        json.dumps([
+            {
+                "chunk_id": "DOC-ROGUE-001",
+                "parent_source_id": "DOC-ROGUE",
+                "source_title": "Rogue",
+                "requested_url": "https://example.invalid",
+                "text": "Unapproved clinical content.",
+            }
+        ]),
+        encoding="utf-8",
+    )
+    with patch.dict(os.environ, {"CORPUS_MANIFEST_PATH": str(rogue_manifest)}, clear=False):
+        with pytest.raises(RuntimeError, match="APPROVED_CORPUS_MANIFEST_MISMATCH"):
+            FrozenDualAnchorRetrievalService()
+
+    # Check readiness directly against rogue NHS manifest and mismatched runtime digest
+    backend_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    data_dir = os.path.join(backend_root, "app", "data")
+    manifest_p = os.path.join(data_dir, "dr_momenul_surgical_corpus_manifest.json")
+    embeddings_p = os.path.join(data_dir, "dr_momenul_surgical_embeddings.npy")
+
+    mem_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    sf = async_sessionmaker(bind=mem_engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        async with sf() as db_sess:
+            ok_rogue_path, rep_rogue_path = await check_readiness(
+                db_sess,
+                manifest_p,
+                embeddings_p,
+                retrieval_ready=True,
+                nhs_manifest_path=str(rogue_manifest),
+            )
+            assert not ok_rogue_path and rep_rogue_path["status"] == "unhealthy"
+
+            ok_rogue_runtime, rep_rogue_runtime = await check_readiness(
+                db_sess,
+                manifest_p,
+                embeddings_p,
+                retrieval_ready=True,
+                active_manifest_sha256="0" * 64,
+            )
+            assert not ok_rogue_runtime and rep_rogue_runtime["status"] == "unhealthy"
+    finally:
+        await mem_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_f1_production_mock_rejected_at_startup_and_routes():
+    """
+    Verifies LLM_PROVIDER='mock' is rejected at production startup (before init_db),
+    in factory/provider checks, and across versioned/compatibility generation routes.
+    """
+    backend_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    with tempfile.TemporaryDirectory(prefix="pg_f1_mock_") as td:
+        pki = create_ephemeral_pki(td)
+        env = os.environ.copy()
+        env.update({
+            "ENVIRONMENT": "production",
+            "CORS_ORIGINS": "https://drmomenul.vercel.app",
+            "DATABASE_URL": "postgresql://u:pw@db.example.com:5432/app",
+            "DB_SSL_MODE": "verify-full",
+            "DB_SSL_ROOT_CERT": pki["ca_crt"],
+            "VIVA_AUTH_SECRET": "prod-mock-reject-secret-at-least-32-chars",
+            "GENERATION_ENABLED": "true",
+            "LLM_PROVIDER": "mock",
+            "PYTHONPATH": backend_root,
+        })
+        script = """
+import asyncio
+import app.core.database as db
+from app.main import create_app
+
+init_calls = []
+async def spy_init_db():
+    init_calls.append("called")
+db.init_db = spy_init_db
+
+app_obj = create_app()
+try:
+    asyncio.run(app_obj.router.lifespan_context(app_obj).__aenter__())
+    raise AssertionError("Expected production startup rejection for LLM_PROVIDER=mock")
+except RuntimeError as exc:
+    assert "MOCK_PROVIDER_FORBIDDEN_IN_PRODUCTION" in str(exc), str(exc)
+    assert init_calls == []
+    print("PROD_MOCK_STARTUP_REJECTED")
+"""
+        proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=20)
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        assert "PROD_MOCK_STARTUP_REJECTED" in proc.stdout
+
+    # Direct provider / factory prohibition in production
+    with patch.dict(os.environ, {"ENVIRONMENT": "production"}, clear=False):
+        with pytest.raises(RuntimeError, match="MOCK_PROVIDER_FORBIDDEN_IN_PRODUCTION"):
+            create_llm_provider("mock")
+        mock_p = MockLLMProvider()
+        assert mock_p.is_available() is False
+        with pytest.raises(RuntimeError, match="MOCK_PROVIDER_FORBIDDEN_IN_PRODUCTION"):
+            mock_p.complete(None)  # type: ignore[arg-type]
+
+    # Route-level rejection on /api/v1/chat, /api/v1/sessions/{id}/turns, and /api/query
+    mem_engine = create_async_engine("sqlite+aiosqlite:///:memory:", **configure_engine_options("sqlite+aiosqlite:///:memory:"))
+    async with mem_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    mem_sf = async_sessionmaker(bind=mem_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def _mem_db():
+        async with mem_sf() as s:
+            yield s
+
+    cand_id = str(uuid.uuid4())
+    async with mem_sf() as s:
+        s.add(Candidate(id=cand_id, external_id="cand-mock-prod", status="ACTIVE"))
+        await s.commit()
+
+    prod_secret = "prod-mock-route-secret-minimum-32-chars!"
+    tok = create_candidate_token(cand_id, secret=prod_secret, exp_sec=3600)
+    hdr = {"Authorization": f"Bearer {tok}"}
+
+    app_mock = create_app(rate_limiter=SlidingWindowRateLimiter(window_seconds=60.0))
+    app_mock.dependency_overrides[get_db] = _mem_db
+    app_mock.dependency_overrides[get_retrieval_service] = lambda: _DeterministicCompatRetrieval()
+    transport = httpx.ASGITransport(app=app_mock, raise_app_exceptions=False)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with patch.dict(
+                os.environ,
+                {
+                    "ENVIRONMENT": "production",
+                    "VIVA_AUTH_SECRET": prod_secret,
+                    "GENERATION_ENABLED": "true",
+                    "LLM_PROVIDER": "mock",
+                },
+                clear=False,
+            ):
+                r_sess = await client.post("/api/v1/sessions", json={"process_generation_id": "g-m"}, headers=hdr)
+                assert r_sess.status_code == 201
+                sid = r_sess.json()["session_id"]
+
+                r_chat = await client.post("/api/v1/chat", json={"message": "burns"})
+                assert r_chat.status_code == 503
+                assert r_chat.json()["detail"]["error"] == "MOCK_PROVIDER_FORBIDDEN_IN_PRODUCTION"
+
+                r_turn = await client.post(
+                    f"/api/v1/sessions/{sid}/turns",
+                    json={"user_input": "Describe inguinal hernia drain rules.", "expected_version": 2},
+                    headers={
+                        **hdr,
+                        "X-Idempotency-Key": f"idem-{uuid.uuid4()}",
+                        "X-Nonce": hashlib.sha256(b"mock-prod-nonce").hexdigest(),
+                    },
+                )
+                assert r_turn.status_code == 503
+                assert r_turn.json()["detail"]["error"] == "MOCK_PROVIDER_FORBIDDEN_IN_PRODUCTION"
+
+                r_q = await client.post("/api/query", json={"message": "How to treat a burn with cool running water?"})
+                assert r_q.status_code == 503
+                assert r_q.json()["status"] == "error"
+                assert r_q.json()["error"]["code"] == "service_unavailable"
+    finally:
+        app_mock.dependency_overrides.clear()
+        await mem_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_f1_compat_and_v1_error_envelope_preservation():
+    """
+    Verifies framing errors and rate-limiter backend failures emit §8.1 envelopes on `/api/query`
+    while preserving legacy `{"detail": ...}` payloads on `/api/v1/*`.
+    """
+    app = create_app(rate_limiter=SlidingWindowRateLimiter(window_seconds=60.0))
+    app.dependency_overrides[get_retrieval_service] = lambda: _DeterministicCompatRetrieval()
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Framing error (conflicting TE + CL) on /api/query vs /api/v1/chat
+            r_compat_frame = await client.post(
+                "/api/query",
+                content=b"{}",
+                headers=[
+                    ("content-type", "application/json"),
+                    ("content-length", "2"),
+                    ("transfer-encoding", "chunked"),
+                ],
+            )
+            assert r_compat_frame.status_code == 400
+            assert r_compat_frame.json()["status"] == "error"
+            assert r_compat_frame.json()["error"]["code"] == "invalid_request"
+
+            r_v1_frame = await client.post(
+                "/api/v1/chat",
+                content=b"{}",
+                headers=[
+                    ("content-type", "application/json"),
+                    ("content-length", "2"),
+                    ("transfer-encoding", "chunked"),
+                ],
+            )
+            assert r_v1_frame.status_code == 400
+            assert "CONFLICTING_LENGTH_AND_TRANSFER_ENCODING" in r_v1_frame.json()["detail"]
+
+            # Rate limiter backend failure on /api/query vs /api/v1/chat
+            with patch.object(
+                SlidingWindowRateLimiter, "check_and_record", side_effect=RuntimeError("limiter failure")
+            ):
+                r_compat_rl = await client.post("/api/query", json={"message": "burns"})
+                assert r_compat_rl.status_code == 503
+                assert r_compat_rl.json()["status"] == "error"
+                assert r_compat_rl.json()["error"]["code"] == "service_unavailable"
+
+                r_v1_rl = await client.post("/api/v1/chat", json={"message": "burns"})
+                assert r_v1_rl.status_code == 503
+                assert "RATE_LIMITER_UNAVAILABLE" in r_v1_rl.json()["detail"]
+    finally:
+        app.dependency_overrides.clear()
