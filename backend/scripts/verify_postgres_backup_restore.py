@@ -54,6 +54,29 @@ FORBIDDEN_ROUTING_KEYS = frozenset(
         "load_balance_hosts",
     }
 )
+FORBIDDEN_ENV_OVERRIDES = frozenset(
+    {
+        "PGHOSTADDR",
+        "PGTARGETSESSIONATTRS",
+        "PGLOADBALANCEHOSTS",
+        "PGSSLNEGOTIATION",
+        "PGREQUIREAUTH",
+        "PGKRBSRVNAME",
+        "PGSERVICE",
+        "PGSERVICEFILE",
+        "PGCHANNELBINDING",
+    }
+)
+STRIPPED_CLIENT_ENV_VARS = frozenset(
+    {
+        *FORBIDDEN_ENV_OVERRIDES,
+        "PGHOST",
+        "PGPORT",
+        "PGDATABASE",
+        "PGUSER",
+        "PGGSSLIB",
+    }
+)
 
 
 class VerificationError(RuntimeError):
@@ -214,8 +237,8 @@ def _run_process(argv: list[str], env: dict[str, str], *, operation: str, log_pa
 
 def _endpoint_env(base_env: dict[str, str], endpoint: FrozenEndpoint) -> dict[str, str]:
     child_env = dict(base_env)
-    child_env.pop("PGSERVICE", None)
-    child_env.pop("PGSERVICEFILE", None)
+    for key in STRIPPED_CLIENT_ENV_VARS:
+        child_env.pop(key, None)
     child_env["PGSSLMODE"] = "verify-full"
     child_env["PGSSLROOTCERT"] = str(endpoint.ca_cert)
     child_env["PGGSSENCMODE"] = "disable"
@@ -410,6 +433,11 @@ def _verify_arguments(args: argparse.Namespace) -> tuple[FrozenEndpoint, FrozenE
         raise VerificationError("A CA certificate file is required for verify-full TLS")
     if os.environ.get("PGSSLMODE", "").lower() != "verify-full":
         raise VerificationError("PGSSLMODE must be set to verify-full")
+    for env_key in sorted(FORBIDDEN_ENV_OVERRIDES):
+        if os.environ.get(env_key, "").strip():
+            raise VerificationError(
+                f"Inherited libpq routing/auth override environment variable '{env_key}' is prohibited"
+            )
     if (args.encryptor is not None) != (args.decryptor is not None):
         raise VerificationError("encryptor and decryptor wrappers must be supplied together")
     if (args.storage_upload_wrapper is None) != (args.storage_download_wrapper is None):
@@ -425,8 +453,8 @@ def _verify_arguments(args: argparse.Namespace) -> tuple[FrozenEndpoint, FrozenE
     ):
         raise VerificationError("source and restore databases must be distinct")
     env = os.environ.copy()
-    env.pop("PGSERVICE", None)
-    env.pop("PGSERVICEFILE", None)
+    for key in STRIPPED_CLIENT_ENV_VARS:
+        env.pop(key, None)
     env["PGSSLMODE"] = "verify-full"
     env["PGSSLROOTCERT"] = str(args.ca_cert.expanduser().resolve())
     env["PGGSSENCMODE"] = "disable"

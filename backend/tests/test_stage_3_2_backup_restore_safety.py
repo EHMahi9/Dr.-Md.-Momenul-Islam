@@ -132,13 +132,69 @@ def test_backup_restore_refuses_service_file_tls_downgrades_and_ca_mismatch(tmp_
     assert str(ca_file.resolve()) in conninfo
 
     child_env = backup_restore._endpoint_env(
-        {"PGSERVICE": "src", "PGSERVICEFILE": str(svc_valid), "PATH": "/usr/bin"},
+        {
+            "PGSERVICE": "src",
+            "PGSERVICEFILE": str(svc_valid),
+            "PGHOSTADDR": "10.99.99.99",
+            "PGHOST": "evil.example",
+            "PGPORT": "6543",
+            "PGDATABASE": "prod",
+            "PGUSER": "other",
+            "PGTARGETSESSIONATTRS": "any",
+            "PGLOADBALANCEHOSTS": "random",
+            "PATH": "/usr/bin",
+        },
         parsed,
     )
-    assert "PGSERVICE" not in child_env
-    assert "PGSERVICEFILE" not in child_env
+    for stripped_key in (
+        "PGSERVICE",
+        "PGSERVICEFILE",
+        "PGHOSTADDR",
+        "PGHOST",
+        "PGPORT",
+        "PGDATABASE",
+        "PGUSER",
+        "PGTARGETSESSIONATTRS",
+        "PGLOADBALANCEHOSTS",
+    ):
+        assert stripped_key not in child_env
     assert child_env["PGSSLMODE"] == "verify-full"
     assert child_env["PGGSSENCMODE"] == "disable"
+
+
+def test_backup_restore_refuses_inherited_pghostaddr_and_routing_env_overrides(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    ca_file = tmp_path / "ca.pem"
+    ca_file.write_text("CA", encoding="utf-8")
+    svc_file = tmp_path / "svc.conf"
+    svc_file.write_text(
+        f"[src]\nhost=127.0.0.1\nport=5432\ndbname=disposable_src\nuser=pg\nsslmode=verify-full\nsslrootcert={ca_file}\n"
+        f"[dst]\nhost=127.0.0.1\nport=5432\ndbname=disposable_dst\nuser=pg\nsslmode=verify-full\nsslrootcert={ca_file}\n",
+        encoding="utf-8",
+    )
+    args = SimpleNamespace(
+        run_id="rc-env-check-20261207",
+        pg_service_file=svc_file,
+        source_service="src",
+        restore_service="dst",
+        ca_cert=ca_file,
+        encryptor=None,
+        decryptor=None,
+        storage_upload_wrapper=None,
+        storage_download_wrapper=None,
+    )
+    for key, val in (
+        ("PGHOSTADDR", "127.0.0.2"),
+        ("PGTARGETSESSIONATTRS", "read-write"),
+        ("PGLOADBALANCEHOSTS", "random"),
+        ("PGSERVICEFILE", str(svc_file)),
+    ):
+        monkeypatch.setenv("PGSSLMODE", "verify-full")
+        monkeypatch.setenv(key, val)
+        with pytest.raises(backup_restore.VerificationError, match=key):
+            backup_restore._verify_arguments(args)
+        monkeypatch.delenv(key, raising=False)
 
 
 def test_backup_restore_rejects_routing_overrides_multihost_and_gss_encryption(tmp_path):
