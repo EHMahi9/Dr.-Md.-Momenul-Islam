@@ -65,10 +65,16 @@ async def check_readiness(
         if res.scalar() == 1:
             checks["database"] = True
     except Exception as e:
+        from app.core.database import classify_pg_timeout_exception
+
         logger.error("Readiness DB check failed (%s)", type(e).__name__)
         if include_diagnostics:
             checks["database_diagnostic"] = type(e).__name__
-        return False, {"status": "unhealthy", "checks": checks}
+        payload: Dict[str, Any] = {"status": "unhealthy", "checks": checks}
+        classified = classify_pg_timeout_exception(e)
+        if classified is not None:
+            payload["error"] = classified.error_code
+        return False, payload
 
     # 2. Manifest integrity
     if os.path.exists(manifest_path):

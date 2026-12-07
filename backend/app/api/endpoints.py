@@ -354,16 +354,18 @@ async def get_readiness_status(response: Response):
             )
             if not is_ready:
                 response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-                if not details.get("checks", {}).get("database", False):
+                if details.get("error") in {
+                    "DATABASE_POOL_EXHAUSTED",
+                    "DATABASE_TRANSACTION_TIMEOUT",
+                    "DATABASE_CONNECTION_LOST",
+                }:
                     response.headers["Retry-After"] = "5"
             return details
     except Exception as e:
         logger.error("Readiness check exception (%s)", type(e).__name__)
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         classified = classify_pg_timeout_exception(e)
-        if classified is not None and classified.error_code == "DATABASE_POOL_EXHAUSTED":
-            response.headers["Retry-After"] = "5"
-        return {
+        payload = {
             "status": "unhealthy",
             "checks": {
                 "database": False,
@@ -375,6 +377,11 @@ async def get_readiness_status(response: Response):
                 "viva_turns": False,
             },
         }
+        if classified is not None:
+            payload["error"] = classified.error_code
+            if classified.retry_after:
+                response.headers["Retry-After"] = classified.retry_after
+        return payload
 
 
 
