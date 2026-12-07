@@ -21,6 +21,7 @@ from app.core.config import (
 )
 from app.schemas.api_models import (
     QueryIntentCategory,
+    QueryUnderstandingResult,
     RetrievalOutcomeState,
     RetrievedEvidenceChunk,
 )
@@ -161,25 +162,18 @@ def _extract_extractive_summary(selected_evidence: List[RetrievedEvidenceChunk])
     return "\n\n".join(excerpts) if excerpts else None
 
 
-def _extract_grounded_warnings_and_urgency(
+def _extract_grounded_warnings(
     selected_evidence: List[RetrievedEvidenceChunk],
-    outcome_state: RetrievalOutcomeState,
-) -> tuple[List[Dict[str, Any]], str]:
+) -> List[Dict[str, Any]]:
     """
-    Extracts structured `warning_signs[]` and `urgency_level` strictly from explicit clinical
-    escalation sections present in the selected NHS passages.
+    Extracts structured `warning_signs[]` strictly from explicit clinical escalation sections
+    present in the selected NHS passages, preserving conditional escalation wording verbatim.
     """
     warning_signs: List[Dict[str, Any]] = []
     seen_desc = set()
-    has_immediate = False
-    has_urgent_advice = False
 
     for chunk in selected_evidence:
         lines = [ln.strip() for ln in re.split(r"\n+", (chunk.text or "").strip()) if ln.strip()]
-        if _HIGH_URGENCY_MARKER_RE.search(chunk.text or ""):
-            has_immediate = True
-        if _MODERATE_URGENCY_MARKER_RE.search(chunk.text or ""):
-            has_urgent_advice = True
 
         active_heading: Optional[str] = None
         section_items: List[str] = []
@@ -205,14 +199,29 @@ def _extract_grounded_warnings_and_urgency(
                     section_items.append(ln)
         _flush_section()
 
-    if has_immediate:
-        urgency_level = "urgent_evaluation"
-    elif has_urgent_advice or outcome_state == RetrievalOutcomeState.LOW_CONFIDENCE_RETRIEVAL:
-        urgency_level = "professional_consultation"
-    else:
-        urgency_level = "general_information"
+    return warning_signs
 
-    return warning_signs, urgency_level
+
+def _determine_query_urgency_level(
+    qu_result: QueryUnderstandingResult,
+    pre_safety: GenerationSafetyState,
+) -> Optional[str]:
+    """
+    Derives `urgency_level` strictly from the applicable query safety assessment (FR-08 / Safety Policy §4),
+    never from conditional source warnings or retrieval confidence.
+    Returns `None` (`null`) when an informational request supports no urgency determination.
+    """
+    if qu_result.is_emergency or pre_safety in (
+        GenerationSafetyState.POSSIBLE_EMERGENCY,
+        GenerationSafetyState.HIGH_RISK_MEDICAL,
+    ):
+        return "urgent_evaluation"
+    if pre_safety in (
+        GenerationSafetyState.DIAGNOSIS_SEEKING,
+        GenerationSafetyState.MEDICATION_OR_TREATMENT_REQUEST,
+    ):
+        return "professional_consultation"
+    return None
 
 
 def _format_sources(selected_evidence: List[RetrievedEvidenceChunk]) -> List[Dict[str, Any]]:
@@ -611,7 +620,8 @@ async def compat_query(
         )
 
     sources = _format_sources(selected_evidence)
-    warning_signs, urgency_level = _extract_grounded_warnings_and_urgency(selected_evidence, outcome_state)
+    warning_signs = _extract_grounded_warnings(selected_evidence)
+    urgency_level = _determine_query_urgency_level(qu_result, pre_safety)
     if response_language == "bn":
         answer = (
             "অনুমোদিত এনএইচএস (NHS) তথ্যভান্ডার থেকে প্রাপ্ত প্রাসঙ্গিক নির্দেশনা (উদ্ধৃত অংশ):\n\n"

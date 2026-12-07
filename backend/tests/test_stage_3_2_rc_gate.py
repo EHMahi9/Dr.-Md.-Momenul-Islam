@@ -90,6 +90,23 @@ class _DeterministicCompatRetrieval(BaseRetrievalService):
                     lexical_overlap=0.6364,
                 )
             ]
+        if "low_confidence_dehydration" in low:
+            manifest_path = Path(__file__).resolve().parents[1] / "app" / "data" / "promoted_corpus_manifest.json"
+            chunks = json.loads(manifest_path.read_text(encoding="utf-8"))
+            hyb4 = next(c for c in chunks if c["chunk_id"] == "DOC-NHS-007-HYB-004")
+            return query.lower(), [
+                RetrievedEvidenceChunk(
+                    rank=1,
+                    chunk_id=hyb4["chunk_id"],
+                    parent_source_id=hyb4["parent_source_id"],
+                    source_title="Dehydration",
+                    source_url=hyb4["requested_url"],
+                    text=hyb4["text"],
+                    rerank_score=0.45,
+                    raw_dense_score=0.60,
+                    lexical_overlap=0.30,
+                )
+            ]
         if "oversized_urgent" in low:
             return query.lower(), [
                 RetrievedEvidenceChunk(
@@ -301,7 +318,7 @@ async def test_f1_compat_health_and_query_contract():
             resp_obj = j_ok["response"]
             assert "cool or lukewarm running water" in resp_obj["answer"].lower()
             assert resp_obj["uncertainty"]
-            assert resp_obj["urgency_level"] == "general_information"
+            assert resp_obj["urgency_level"] is None
             assert resp_obj["professional_care"]
             assert len(resp_obj["sources"]) == 1
             src = resp_obj["sources"][0]
@@ -338,7 +355,8 @@ async def test_f1_compat_health_and_query_contract():
             assert jbn["status"] == "success"
             assert jbn["language"] == "mixed"
 
-            # 6b. Real frozen DOC-NHS-010-HYB-004 preserves complete Immediate action required + warning_signs + urgency_level
+            # 6b. Real frozen DOC-NHS-010-HYB-004 preserves complete conditional escalation warnings,
+            # while informational query safety clearance leaves urgency_level=None (FR-08)
             r_fever = await client.post(
                 "/api/query",
                 json={"message": "How to treat a high temperature in a 6-month-old child?", "language": "en"},
@@ -350,9 +368,33 @@ async def test_f1_compat_health_and_query_contract():
             assert "immediate action required: call 999 if your child" in fresp["answer"].lower()
             assert "has a stiff neck" in fresp["answer"].lower()
             assert "does not fade when you press a glass against it" in fresp["answer"].lower()
-            assert fresp["urgency_level"] == "urgent_evaluation"
+            assert fresp["urgency_level"] is None
             assert any("call 999" in ws["description"].lower() for ws in fresp["warning_signs"])
             assert any("call 111" in ws["description"].lower() for ws in fresp["warning_signs"])
+
+            # Low-confidence retrieval + conditional source warning also leaves urgency_level=None (no fabricated B/C tier)
+            r_low_dehyd = await client.post(
+                "/api/query",
+                json={"message": "low_confidence_dehydration mild thirst", "language": "en"},
+            )
+            assert r_low_dehyd.status_code == 200
+            j_dehyd = r_low_dehyd.json()
+            assert j_dehyd["status"] == "success"
+            dresp = j_dehyd["response"]
+            assert "immediate action required: call 999 or go to a&e if:" in dresp["answer"].lower()
+            assert any("call 999" in ws["description"].lower() for ws in dresp["warning_signs"])
+            assert dresp["urgency_level"] is None
+
+            # Whereas an emergency symptom presentation triggers safety_response + urgent_evaluation
+            r_fever_emerg = await client.post(
+                "/api/query",
+                json={"message": "My child has a high fever and a rash glass test that does not fade", "language": "en"},
+            )
+            assert r_fever_emerg.status_code == 200
+            jfe = r_fever_emerg.json()
+            assert jfe["status"] == "safety_response"
+            assert jfe["response"]["urgency_level"] == "urgent_evaluation"
+            assert jfe["response"]["sources"] == []
 
             # 6c. Oversized passage whose warning section cannot fit intact abstains cleanly
             r_over = await client.post("/api/query", json={"message": "oversized_urgent child fever"})
