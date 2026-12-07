@@ -402,14 +402,16 @@ Before the first user message, the chat interface should provide simple, welcomi
 | Attribute | Status |
 |---|---|
 | In-session conversation display | REQUIRED (current session messages visible during the session) |
-| Persistent conversation history | **TO BE DECIDED** (FR-11, PR-05) |
+| Persistent, user-facing conversation history across sessions | **TO BE DECIDED** (FR-11, PR-05) |
 | User accounts | **TO BE DECIDED** |
 | Long-term profiles | **TO BE DECIDED** |
 
+The backend's clinical-viva session/turn records are persisted under the RC retention policy in PR-05, but the UI does not expose a long-term conversation-history feature. Backend retention must not be presented as permanent storage or a user-visible history guarantee.
+
 **Constraints:**
-* Do not assume permanent history.
+* Do not assume permanent or user-visible history.
 * Do not add accounts or long-term profiles unless requirements later justify them.
-* If conversation persistence is later implemented, a separate privacy and deletion design is required.
+* The existing viva session retention does not authorize generic conversation-memory features; any such feature needs a separate privacy and deletion design.
 
 ---
 

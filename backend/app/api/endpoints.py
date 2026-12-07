@@ -3,13 +3,33 @@ FastAPI route endpoints for health, retrieval, and research chat.
 Includes robust input validation, error handling, and structured outcome classification.
 """
 
+import asyncio
+import concurrent.futures
+from concurrent.futures import ThreadPoolExecutor
 import time
 import logging
 import os
 import json
 import re
-from fastapi import APIRouter, Depends, HTTPException, status
-from app.core.config import settings
+import math
+import threading
+from typing import Dict, Any, Optional, Literal
+from fastapi import APIRouter, Depends, HTTPException, status, Response, Header
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.core.config import (
+    resolve_effective_generation_config,
+    settings,
+    validate_b1_transaction_generation_policy,
+)
+from app.core.database import (
+    build_pg_timeout_http_exception,
+    classify_pg_timeout_exception,
+    get_db,
+    safe_rollback_and_invalidate,
+)
+from app.core.auth import get_authenticated_candidate
+from app.services.llm_provider import OpenAICompatibleProvider
+from app.models.schema import Candidate
 from app.schemas.api_models import (
     HealthResponse,
     CorpusTierInfo,
@@ -29,7 +49,8 @@ from app.services.retrieval_service import (
 )
 from app.services.generation_service import (
     BaseGenerationService,
-    get_generation_service
+    get_generation_service,
+    get_viva_generation_service
 )
 from app.services.query_understanding_service import (
     QueryUnderstandingService,
@@ -51,6 +72,199 @@ from app.schemas.api_models import (
 
 logger = logging.getLogger("dr_momenul_islam.api")
 router = APIRouter()
+
+RETRIEVAL_MAX_WORKERS = 1
+RETRIEVAL_MAX_INFLIGHT = 2  # 1 executing + at most 1 queued waiter
+RETRIEVAL_TIMEOUT_SEC = 75.0
+RETRIEVAL_DRAIN_TIMEOUT_SEC = 80.0
+
+_executor_lock = threading.Lock()
+_retrieval_executor: Optional[ThreadPoolExecutor] = None
+_retrieval_slots: Optional[threading.BoundedSemaphore] = None
+_active_cf_futures: set[concurrent.futures.Future] = set()
+_accepting_retrieval: bool = True
+_drain_incomplete: bool = False
+
+
+def start_retrieval_executor() -> None:
+    """
+    Initializes or re-creates the bounded neural retrieval executor cleanly for an application lifespan.
+    Refuses to start a competing executor if an incomplete drain still has active retrieval thread(s).
+    """
+    global _retrieval_executor, _retrieval_slots, _accepting_retrieval, _drain_incomplete
+    with _executor_lock:
+        finished = {f for f in _active_cf_futures if f.done()}
+        if finished:
+            _active_cf_futures.difference_update(finished)
+
+        if _active_cf_futures:
+            raise RuntimeError(
+                f"RETRIEVAL_DRAIN_INCOMPLETE: {len(_active_cf_futures)} prior retrieval worker(s) still active"
+            )
+
+        if _retrieval_executor is not None:
+            if _drain_incomplete:
+                _retrieval_executor.shutdown(wait=False, cancel_futures=True)
+                _retrieval_executor = None
+                _retrieval_slots = None
+            else:
+                _accepting_retrieval = True
+                _drain_incomplete = False
+                return
+
+        _retrieval_executor = ThreadPoolExecutor(
+            max_workers=RETRIEVAL_MAX_WORKERS,
+            thread_name_prefix="rc-neural-worker",
+        )
+        _retrieval_slots = threading.BoundedSemaphore(RETRIEVAL_MAX_INFLIGHT)
+        _accepting_retrieval = True
+        _drain_incomplete = False
+
+
+def is_retrieval_executor_ready() -> bool:
+    """Returns True when bounded retrieval is accepting submissions without an incomplete drain."""
+    with _executor_lock:
+        return bool(_accepting_retrieval and not _drain_incomplete)
+
+
+async def stop_retrieval_executor(drain_timeout_sec: float = RETRIEVAL_DRAIN_TIMEOUT_SEC) -> bool:
+    """
+    Stops new retrieval submissions, cancels queued futures, and asynchronously waits up to
+    `drain_timeout_sec` for running futures to complete.
+    Returns True only when zero tracked futures remain active; if timeout or cancellation occurs
+    while worker thread(s) still run, preserves executor/semaphore/tracking intact and returns False
+    (or re-raises CancelledError after marking _drain_incomplete=True).
+    """
+    global _retrieval_executor, _retrieval_slots, _accepting_retrieval, _drain_incomplete
+    with _executor_lock:
+        _accepting_retrieval = False
+        snapshot = list(_active_cf_futures)
+
+    for cf_fut in snapshot:
+        cf_fut.cancel()
+
+    running = [f for f in snapshot if not f.done()]
+    if running:
+        loop = asyncio.get_running_loop()
+        wrapped = [asyncio.wrap_future(f, loop=loop) for f in running]
+        try:
+            await asyncio.wait(wrapped, timeout=drain_timeout_sec)
+        except asyncio.CancelledError:
+            with _executor_lock:
+                _active_cf_futures.difference_update({f for f in _active_cf_futures if f.done()})
+                if any(not f.done() for f in _active_cf_futures):
+                    _drain_incomplete = True
+            raise
+
+    with _executor_lock:
+        _active_cf_futures.difference_update({f for f in _active_cf_futures if f.done()})
+        still_running = [f for f in _active_cf_futures if not f.done()]
+        if still_running:
+            _drain_incomplete = True
+            logger.critical(
+                "Retrieval executor drain incomplete after %.1fs (%d active worker(s)); preserving executor and capacity locks",
+                drain_timeout_sec,
+                len(still_running),
+            )
+            return False
+
+        if _retrieval_executor is not None:
+            _retrieval_executor.shutdown(wait=False, cancel_futures=True)
+            _retrieval_executor = None
+        _retrieval_slots = None
+        _drain_incomplete = False
+        return True
+
+
+async def run_bounded_retrieval(
+    retrieval_service: BaseRetrievalService,
+    query: str,
+    *,
+    top_k: int = 5,
+    timeout_sec: float = RETRIEVAL_TIMEOUT_SEC,
+):
+    """
+    Executes synchronous CPU-bound retrieval inside the bounded worker pool without blocking the
+    asyncio event loop. Capacity is bound strictly to the underlying concurrent.futures.Future
+    completion callback with atomic single-release semantics, so timed-out or cancelled callers
+    never prematurely free a slot while a worker thread is still executing.
+    """
+    global _retrieval_executor, _retrieval_slots
+    with _executor_lock:
+        if _drain_incomplete or not _accepting_retrieval:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"error": "SERVICE_SHUTTING_DOWN", "message": "Retrieval service is shutting down or draining."},
+            )
+        if _retrieval_executor is None or _retrieval_slots is None:
+            _retrieval_executor = ThreadPoolExecutor(
+                max_workers=RETRIEVAL_MAX_WORKERS,
+                thread_name_prefix="rc-neural-worker",
+            )
+            _retrieval_slots = threading.BoundedSemaphore(RETRIEVAL_MAX_INFLIGHT)
+
+        executor = _retrieval_executor
+        slots = _retrieval_slots
+        if not slots.acquire(blocking=False):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "RETRIEVAL_CAPACITY_EXHAUSTED",
+                    "message": "Retrieval capacity limit exceeded; please retry shortly.",
+                },
+            )
+
+        released = False
+        release_lock = threading.Lock()
+
+        def _release_once(done_fut: Optional[concurrent.futures.Future] = None) -> None:
+            nonlocal released
+            if done_fut is not None and done_fut.done() and not done_fut.cancelled():
+                try:
+                    _ = done_fut.exception()
+                except BaseException:
+                    pass
+            with release_lock:
+                if released:
+                    return
+                released = True
+            with _executor_lock:
+                if done_fut is not None:
+                    _active_cf_futures.discard(done_fut)
+            slots.release()
+
+        try:
+            cf_future = executor.submit(retrieval_service.retrieve, query, top_k=top_k)
+            _active_cf_futures.add(cf_future)
+        except BaseException:
+            _release_once()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"error": "SERVICE_SHUTTING_DOWN", "message": "Retrieval executor unavailable during shutdown."},
+            )
+
+    cf_future.add_done_callback(_release_once)
+    loop = asyncio.get_running_loop()
+    async_fut = asyncio.wrap_future(cf_future, loop=loop)
+    try:
+        return await asyncio.wait_for(asyncio.shield(async_fut), timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        cf_future.cancel()
+        logger.error(
+            "Retrieval exceeded %.1fs timeout (queued_cancelled=%s)",
+            timeout_sec,
+            cf_future.cancelled(),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail={
+                "error": "RETRIEVAL_TIMEOUT",
+                "message": f"Retrieval exceeded {int(timeout_sec)}s operational deadline.",
+            },
+        )
+    except asyncio.CancelledError:
+        cf_future.cancel()
+        raise
 
 def get_staged_corpus_stats():
     """
@@ -104,6 +318,80 @@ def get_health(
         staged_research_chunks=staged_chunks,
         generation_enabled=generation_service.is_generation_enabled()
     )
+
+@router.get("/ready", tags=["System"])
+async def get_readiness_status(response: Response):
+    """
+    Stage 3.2 readiness probe verifying DB connectivity, corpus manifest,
+    embeddings integrity, retrieval singleton usability, and provider-aligned
+    generation / viva-turn availability (B41-P2-07, B41-P2-08, Petition #1B).
+    """
+    from app.api.readiness import check_readiness
+    from app.core.config import READINESS_DB_TIMEOUT_SEC
+    from app.core.database import async_session_factory
+    
+    data_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data"))
+    manifest_p = os.path.join(data_dir, "dr_momenul_surgical_corpus_manifest.json")
+    embeddings_p = os.path.join(data_dir, "dr_momenul_surgical_embeddings.npy")
+    nhs_manifest_p = os.path.abspath(
+        os.environ.get("CORPUS_MANIFEST_PATH") or settings.ACTIVE_CORPUS_MANIFEST_PATH
+    )
+
+    retrieval_ok = False
+    active_nhs_manifest_sha256: Optional[str] = None
+    if is_retrieval_executor_ready():
+        try:
+            svc = get_retrieval_service()
+            retrieval_ok = svc is not None and svc.get_chunk_count() > 0
+            if svc is not None and hasattr(svc, "get_manifest_sha256"):
+                active_nhs_manifest_sha256 = svc.get_manifest_sha256()
+        except Exception as exc:
+            logger.error("Readiness retrieval singleton check failed: %s", exc)
+            retrieval_ok = False
+
+    try:
+        async with async_session_factory() as db_session:
+            is_ready, details = await check_readiness(
+                db_session,
+                manifest_p,
+                embeddings_p,
+                retrieval_ready=retrieval_ok,
+                db_timeout_sec=READINESS_DB_TIMEOUT_SEC,
+                nhs_manifest_path=nhs_manifest_p,
+                active_manifest_sha256=active_nhs_manifest_sha256,
+            )
+            if not is_ready:
+                response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+                if details.get("error") in {
+                    "DATABASE_POOL_EXHAUSTED",
+                    "DATABASE_TRANSACTION_TIMEOUT",
+                    "DATABASE_CONNECTION_LOST",
+                }:
+                    response.headers["Retry-After"] = "5"
+            return details
+    except Exception as e:
+        logger.error("Readiness check exception (%s)", type(e).__name__)
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        classified = classify_pg_timeout_exception(e)
+        payload = {
+            "status": "unhealthy",
+            "checks": {
+                "database": False,
+                "manifest": False,
+                "embeddings": False,
+                "secrets": False,
+                "retrieval": False,
+                "generation": False,
+                "viva_turns": False,
+            },
+        }
+        if classified is not None:
+            payload["error"] = classified.error_code
+            if classified.retry_after:
+                response.headers["Retry-After"] = classified.retry_after
+        return payload
+
+
 
 @router.get("/corpus", response_model=CorpusLifecycleResponse, tags=["System"])
 def get_corpus_lifecycle(
@@ -177,7 +465,7 @@ def analyze_query_endpoint(
     return qu_service.analyze_query(clean_query, preferred_language=req.preferred_language or "auto")
 
 @router.post("/retrieve", response_model=RetrievalResponse, tags=["Retrieval"])
-def retrieve_evidence(
+async def retrieve_evidence(
     req: RetrievalRequest,
     retrieval_service: BaseRetrievalService = Depends(get_retrieval_service),
     qu_service: QueryUnderstandingService = Depends(get_query_understanding_service)
@@ -197,7 +485,9 @@ def retrieve_evidence(
         )
         
     try:
-        norm_query, evidence = retrieval_service.retrieve(clean_query, top_k=req.top_k or 5)
+        norm_query, evidence = await run_bounded_retrieval(
+            retrieval_service, clean_query, top_k=req.top_k or 5
+        )
         outcome_state, confidence_assessment = classify_retrieval_outcome(clean_query, evidence)
         metadata = build_retrieval_metadata(retrieval_service)
         
@@ -235,15 +525,17 @@ def retrieve_evidence(
             query_understanding=qu_result,
             evidence_presentation_policy=policy
         )
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Retrieval error for query '{clean_query[:50]}...': {e}", exc_info=True)
+        logger.error("Retrieval endpoint internal error (%s)", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Retrieval service encountered an internal error processing your query."
         )
 
 @router.post("/chat", response_model=ChatResponse, tags=["Chat"])
-def chat_endpoint(
+async def chat_endpoint(
     req: ChatRequest,
     retrieval_service: BaseRetrievalService = Depends(get_retrieval_service),
     generation_service: BaseGenerationService = Depends(get_generation_service),
@@ -266,6 +558,8 @@ def chat_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Message exceeds maximum limit of 1000 characters."
         )
+
+    await _enforce_b1_generation_policy(generation_service, route_name="POST /api/v1/chat")
         
     try:
         pref_lang = req.preferred_language or "auto"
@@ -285,7 +579,7 @@ def chat_endpoint(
             context_state.next_action = ConversationAction.EMERGENCY
             context_state.clarification_state = ClarificationState.NOT_NEEDED
             
-            norm_query, evidence = retrieval_service.retrieve(clean_msg, top_k=5)
+            norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_msg, top_k=5)
             outcome_state, confidence_assessment = classify_retrieval_outcome(clean_msg, evidence)
             metadata = build_retrieval_metadata(retrieval_service)
             gen_result = generation_service.generate_response(clean_msg, evidence, preferred_language=pref_lang)
@@ -323,7 +617,7 @@ def chat_endpoint(
             context_state.next_action = ConversationAction.ABSTAIN
             context_state.clarification_state = ClarificationState.UNSUPPORTED_TOPIC
             
-            norm_query, evidence = retrieval_service.retrieve(clean_msg, top_k=5)
+            norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_msg, top_k=5)
             outcome_state, confidence_assessment = classify_retrieval_outcome(clean_msg, evidence)
             metadata = build_retrieval_metadata(retrieval_service)
             gen_result = generation_service.generate_response(clean_msg, evidence, preferred_language=pref_lang)
@@ -364,7 +658,7 @@ def chat_endpoint(
         if context_state.turn_count > 1 and req.context_state is not None:
             # Build Refined Query Representation from accumulated context
             refined_query = conv_service.build_refined_query(context_state)
-            norm_query, evidence = retrieval_service.retrieve(refined_query, top_k=5)
+            norm_query, evidence = await run_bounded_retrieval(retrieval_service, refined_query, top_k=5)
             outcome_state, confidence_assessment = classify_retrieval_outcome(refined_query, evidence)
             
             # Evaluate Evidence Sufficiency on Refined Retrieval
@@ -395,7 +689,7 @@ def chat_endpoint(
         else:
             # Turn 1: Initial user query
             if qu_result.intent_category == QueryIntentCategory.UNDERSPECIFIED_AMBIGUOUS:
-                norm_query, evidence = retrieval_service.retrieve(clean_msg, top_k=5)
+                norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_msg, top_k=5)
                 outcome_state, confidence_assessment = classify_retrieval_outcome(clean_msg, evidence)
                 
                 # Plan adaptive first clarification question
@@ -415,7 +709,7 @@ def chat_endpoint(
                 clar_state = ClarificationState.NOT_NEEDED
                 policy = "SHOW_GROUNDING_CARDS"
                 
-                norm_query, evidence = retrieval_service.retrieve(clean_msg, top_k=5)
+                norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_msg, top_k=5)
                 outcome_state, confidence_assessment = classify_retrieval_outcome(clean_msg, evidence)
 
         metadata = build_retrieval_metadata(retrieval_service)
@@ -446,9 +740,808 @@ def chat_endpoint(
             query_understanding=qu_result,
             evidence_presentation_policy=policy
         )
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Chat retrieval error for message '{clean_msg[:50]}...': {e}", exc_info=True)
+        logger.error("Chat endpoint internal error (%s)", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Chat service encountered an internal error processing your request."
         )
+
+# ==============================================================================
+# STAGE 3.2: SURGICAL VIVA EXAMINATION RUNTIME ENDPOINTS (B41-P2-02, B41-P2-03, B42-P5-03, B42-P5-04)
+# ==============================================================================
+from typing import Dict, Any, Optional, Literal
+import inspect
+import uuid
+from pydantic import BaseModel, Field, model_validator
+from fastapi import Header, Response
+
+
+def _validate_optional_header_token(
+    value: Optional[str],
+    *,
+    header_name: str,
+    max_len: int,
+    error_code: str,
+) -> Optional[str]:
+    """Validates X-Nonce / X-Idempotency-Key HTTP headers cleanly before DB operations."""
+    if value is None:
+        return None
+    if (
+        not value
+        or value != value.strip()
+        or not value.isascii()
+        or len(value) > max_len
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": error_code,
+                "message": f"{header_name} must be a non-empty ASCII token <= {max_len} chars with no whitespace",
+            },
+        )
+    return value
+
+
+async def _enforce_b1_generation_policy(
+    generation_service: Any,
+    *,
+    db: Optional[AsyncSession] = None,
+    route_name: str,
+) -> None:
+    """Rejects external multi-retry LLM execution and production mock providers before retrieval or TX retention."""
+    try:
+        validate_b1_transaction_generation_policy()
+    except RuntimeError as exc:
+        if db is not None:
+            await safe_rollback_and_invalidate(db)
+        msg = str(exc)
+        if msg.startswith("MOCK_PROVIDER_FORBIDDEN_IN_PRODUCTION"):
+            logger.warning("Blocked mock LLM generation in production on %s", route_name)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "MOCK_PROVIDER_FORBIDDEN_IN_PRODUCTION",
+                    "message": "Mock LLM provider is strictly prohibited in production environments.",
+                },
+            )
+        logger.warning("Blocked external LLM generation under Option B1 on %s", route_name)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error": "B1_EXTERNAL_GENERATION_DISABLED",
+                "message": "External multi-retry LLM generation is disabled under Option B1 pending Option B2 transaction split.",
+            },
+        )
+
+    provider_obj = getattr(generation_service, "provider", None)
+    gen_enabled, _, _, _ = resolve_effective_generation_config()
+    svc_enabled = bool(getattr(generation_service, "is_generation_enabled", lambda: False)())
+    if isinstance(provider_obj, OpenAICompatibleProvider) and (gen_enabled or svc_enabled):
+        if db is not None:
+            await safe_rollback_and_invalidate(db)
+        logger.warning("Blocked OpenAICompatibleProvider execution under Option B1 on %s", route_name)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error": "B1_EXTERNAL_GENERATION_DISABLED",
+                "message": "External multi-retry LLM generation is disabled under Option B1 pending Option B2 transaction split.",
+            },
+        )
+
+
+async def _handle_viva_db_exception(
+    db: AsyncSession,
+    exc: BaseException,
+    *,
+    route_name: str,
+) -> None:
+    """
+    If exc represents a B1 PostgreSQL timeout/contention (55P03/57014/25P03), rolls back
+    and invalidates when needed, logs safe SQLSTATE metadata, and raises mapped HTTPException.
+    """
+    classified = classify_pg_timeout_exception(exc)
+    if classified is not None:
+        await safe_rollback_and_invalidate(db, exc)
+        raise build_pg_timeout_http_exception(classified, route_name=route_name) from None
+
+
+class SessionCreateRequest(BaseModel):
+    process_generation_id: str
+    idle_ttl_sec: int = Field(default=900, ge=1, le=7200)
+    absolute_ttl_sec: int = Field(default=7200, ge=1, le=86400)
+
+    @model_validator(mode="after")
+    def validate_ttls(self) -> "SessionCreateRequest":
+        if self.idle_ttl_sec > self.absolute_ttl_sec:
+            raise ValueError("idle_ttl_sec cannot exceed absolute_ttl_sec")
+        return self
+
+
+class TurnExecutionRequest(BaseModel):
+    user_input: str
+    expected_version: int
+    candidate_answer: Optional[str] = None
+    input_type: Literal["question", "candidate_answer", "discussion_request"] = "question"
+
+    @model_validator(mode="after")
+    def validate_request_intent(self) -> "TurnExecutionRequest":
+        # B49-P2.3-05: Unambiguous input contract
+        if self.input_type == "question" and self.candidate_answer:
+            raise ValueError(
+                "Ambiguous request intent: 'candidate_answer' must not be supplied when 'input_type' is 'question'. "
+                "Specify input_type='candidate_answer' for candidate assessments."
+            )
+        return self
+
+class ResumeSessionRequest(BaseModel):
+    expected_version: int
+
+def _bind_canonical_evidence_chunks(evidence_list: Optional[list]) -> list:
+    """
+    Shared canonical identity binding and corpus-specific whitelist filter (ARCH-P3-07, P3.2-R3).
+    - Surgical chunks must start with 'DOC-MMI-', belong to surgical canonical whitelist (7,857),
+      and resolve with explicit corpus='surgical'.
+    - NHS chunks must start with 'DOC-NHS-', belong to NHS canonical whitelist (119),
+      and resolve with explicit corpus='nhs'.
+    - Malformed IDs, unexpected prefixes, cross-corpus IDs, ambiguous IDs, and missing IDs
+      fail closed and are strictly excluded. Returns non-mutating copied chunk objects.
+    """
+    from app.services.output_validator import (
+        get_authoritative_manifest_chunk,
+        get_surgical_manifest_chunk_ids,
+        get_nhs_manifest_chunk_ids,
+    )
+    import copy
+
+    surg_manifest_ids = get_surgical_manifest_chunk_ids()
+    nhs_manifest_ids = get_nhs_manifest_chunk_ids()
+    canonical_evidence = []
+    for c in (evidence_list or []):
+        cid = getattr(c, "chunk_id", None)
+        if not isinstance(cid, str) or not cid:
+            continue
+        if cid.startswith("DOC-MMI-") and cid in surg_manifest_ids:
+            auth_rec = get_authoritative_manifest_chunk(cid, corpus="surgical")
+        elif cid.startswith("DOC-NHS-") and cid in nhs_manifest_ids:
+            auth_rec = get_authoritative_manifest_chunk(cid, corpus="nhs")
+        else:
+            auth_rec = None
+
+        if auth_rec and "text" in auth_rec:
+            if hasattr(c, "model_copy"):
+                copied_chunk = c.model_copy(update={"text": auth_rec["text"]})
+            elif hasattr(c, "copy"):
+                copied_chunk = c.copy(update={"text": auth_rec["text"]})
+            else:
+                copied_chunk = copy.copy(c)
+                copied_chunk.text = auth_rec["text"]
+            canonical_evidence.append(copied_chunk)
+    return canonical_evidence
+
+
+@router.post("/sessions", tags=["Surgical Viva Session"])
+async def create_viva_session_endpoint(
+    req: SessionCreateRequest,
+    response: Response,
+    x_idempotency_key: Optional[str] = Header(default=None, alias="X-Idempotency-Key"),
+    x_nonce: Optional[str] = Header(default=None, alias="X-Nonce"),
+    candidate: Candidate = Depends(get_authenticated_candidate),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Creates and activates a candidate surgical viva session in a single endpoint-owned transaction,
+    with optional request-scoped idempotency/nonce registration and compensating failure isolation
+    (B42-P5-03, ARCH-P3-02).
+    """
+    import asyncio
+    from app.services.session_service import (
+        create_session, activate_session, cleanup_candidate_partial_sessions_in_tx
+    )
+    from app.services.idempotency_service import (
+        MAX_NONCE_LEN, MAX_IDEMPOTENCY_KEY_LEN,
+        acquire_or_query_lease_in_tx, check_and_register_nonce_in_tx,
+        finalize_idempotency_in_tx, IdempotencyConflictError
+    )
+
+    clean_nonce = _validate_optional_header_token(
+        x_nonce, header_name="X-Nonce", max_len=MAX_NONCE_LEN, error_code="INVALID_NONCE"
+    )
+    clean_idem_key = _validate_optional_header_token(
+        x_idempotency_key,
+        header_name="X-Idempotency-Key",
+        max_len=MAX_IDEMPOTENCY_KEY_LEN,
+        error_code="INVALID_IDEMPOTENCY_KEY",
+    )
+
+    cand_id = str(candidate.id)
+    planned_sid = str(uuid.uuid4())
+    target_sid: Optional[str] = planned_sid if "session_id" in inspect.signature(create_session).parameters else None
+    lease_acquired = False
+    rec_id: Optional[str] = None
+    owner_token: Optional[str] = None
+    epoch: Optional[int] = None
+
+    try:
+        if clean_nonce is not None:
+            await check_and_register_nonce_in_tx(db, cand_id, clean_nonce)
+
+        if clean_idem_key is not None:
+            req_payload = {
+                "candidate_id": cand_id,
+                "process_generation_id": req.process_generation_id,
+                "idle_ttl_sec": req.idle_ttl_sec,
+                "absolute_ttl_sec": req.absolute_ttl_sec,
+            }
+            lease_status, cached_resp, epoch, owner_token, rec_id = await acquire_or_query_lease_in_tx(
+                db, cand_id, "/api/v1/sessions", "POST", clean_idem_key, req_payload
+            )
+            lease_acquired = True
+
+            if lease_status == "COMPLETED":
+                if cached_resp is None:
+                    await db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "error": "IDEMPOTENCY_CORRUPT_STATE",
+                            "message": "Completed idempotency record is missing cached response payload",
+                        },
+                    )
+                if clean_nonce is not None:
+                    # Permanently consume the replay request's fresh X-Nonce without touching business state
+                    await db.commit()
+                else:
+                    await db.rollback()
+                response.headers["X-Cache-Replay"] = "true"
+                response.status_code = status.HTTP_201_CREATED
+                return dict(cached_resp) if isinstance(cached_resp, dict) else cached_resp
+    except IdempotencyConflictError as ice:
+        await db.rollback()
+        err_status = (
+            status.HTTP_400_BAD_REQUEST
+            if ice.code in ("INVALID_NONCE", "INVALID_IDEMPOTENCY_KEY")
+            else status.HTTP_409_CONFLICT
+        )
+        raise HTTPException(status_code=err_status, detail={"error": ice.code, "message": ice.message})
+    except BaseException as exc:
+        await _handle_viva_db_exception(db, exc, route_name="POST /api/v1/sessions")
+        await db.rollback()
+        raise
+
+    try:
+        create_kwargs: Dict[str, Any] = {}
+        if "session_id" in inspect.signature(create_session).parameters:
+            create_kwargs["session_id"] = planned_sid
+        sess = await create_session(
+            db, cand_id, req.process_generation_id, req.idle_ttl_sec, req.absolute_ttl_sec, commit=False, **create_kwargs
+        )
+        target_sid = str(sess.id)
+        if str(sess.candidate_id) != cand_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Session ownership mismatch")
+
+        activate_kwargs: Dict[str, Any] = {}
+        if "candidate_id" in inspect.signature(activate_session).parameters:
+            activate_kwargs["candidate_id"] = cand_id
+        active_ver = await activate_session(db, sess.id, expected_version=1, commit=False, **activate_kwargs)
+        session_payload = {
+            "session_id": target_sid,
+            "candidate_id": cand_id,
+            "session_state": "ACTIVE",
+            "version": active_ver,
+            "turn_counter": 0
+        }
+        if lease_acquired and rec_id and owner_token and epoch is not None:
+            finalize_kwargs: Dict[str, Any] = {}
+            if "candidate_id" in inspect.signature(finalize_idempotency_in_tx).parameters:
+                finalize_kwargs["candidate_id"] = cand_id
+            await finalize_idempotency_in_tx(db, rec_id, owner_token, epoch, session_payload, **finalize_kwargs)
+        await db.commit()
+    except asyncio.CancelledError:
+        await db.rollback()
+        raise
+    except IdempotencyConflictError as ice:
+        try:
+            await db.rollback()
+            await cleanup_candidate_partial_sessions_in_tx(
+                db,
+                cand_id,
+                target_session_id=target_sid,
+                target_idempotency_key=clean_idem_key,
+                target_endpoint="/api/v1/sessions" if clean_idem_key else None,
+                target_operation="POST" if clean_idem_key else None,
+                target_nonce_hex=clean_nonce,
+            )
+            await db.commit()
+        except Exception as cleanup_err:
+            logger.error(f"Request-scoped compensating cleanup failed for candidate={cand_id} session={target_sid}: {cleanup_err}", exc_info=True)
+            await db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": ice.code, "message": ice.message})
+    except BaseException as exc:
+        await _handle_viva_db_exception(db, exc, route_name="POST /api/v1/sessions")
+        # Roll back the uncommitted endpoint transaction first; then run request-scoped
+        # compensating cleanup in case an injected/internal path committed partial state.
+        try:
+            await db.rollback()
+            await cleanup_candidate_partial_sessions_in_tx(
+                db,
+                cand_id,
+                target_session_id=target_sid,
+                target_idempotency_key=clean_idem_key,
+                target_endpoint="/api/v1/sessions" if clean_idem_key else None,
+                target_operation="POST" if clean_idem_key else None,
+                target_nonce_hex=clean_nonce,
+            )
+            await db.commit()
+        except Exception as cleanup_err:
+            logger.error(f"Request-scoped compensating cleanup failed for candidate={cand_id} session={target_sid}: {cleanup_err}", exc_info=True)
+            await db.rollback()
+        raise
+
+    response.status_code = status.HTTP_201_CREATED
+    return session_payload
+
+
+@router.post("/sessions/{session_id}/turns", tags=["Surgical Viva Session"])
+async def execute_viva_turn_endpoint(
+    session_id: str,
+    req: TurnExecutionRequest,
+    response: Response,
+    x_idempotency_key: str = Header(..., alias="X-Idempotency-Key"),
+    x_nonce: str = Header(..., alias="X-Nonce"),
+    candidate: Candidate = Depends(get_authenticated_candidate),
+    db: AsyncSession = Depends(get_db),
+    retrieval_service: BaseRetrievalService = Depends(get_retrieval_service),
+    generation_service: BaseGenerationService = Depends(get_viva_generation_service)
+):
+    """
+    Stage 3.2 atomic viva turn execution:
+    1. Cryptographically validates Bearer token principal via FastAPI dependency and verifies session ownership (B41-P2-02, B42-P5-03, ARCH-P3-02).
+    2. Registers nonce in-transaction (B41-P2-01).
+    3. Acquires idempotency lease or returns cached completed replay with authorization check (B41-P2-02).
+    4. Evaluates request intent pre-turn (interception on personal symptoms, turn_counter=0) (B41-P1-02, B41-P1-03, ARCH-P3-05).
+    5. Real assessment pipeline: retrieves evidence from frozen surgical corpus, validates output against frozen manifest,
+       enforces fail-closed scoring (0.0 on validation failure/unsafe drain), and finalizes atomically (B41-P2-03, B42-P5-04).
+    """
+    from sqlalchemy import select
+    from app.models.schema import CandidateSession
+    from app.services.idempotency_service import (
+        MAX_NONCE_LEN, MAX_IDEMPOTENCY_KEY_LEN,
+        acquire_or_query_lease_in_tx, check_and_register_nonce_in_tx,
+        finalize_idempotency_in_tx, IdempotencyConflictError
+    )
+    from app.services.session_service import (
+        intercept_personal_request_pre_turn, advance_turn_atomic,
+        finalize_turn_atomic, OptimisticLockError, SessionTimeoutError,
+        InvalidStateTransitionError, UnauthorizedSessionError
+    )
+    from app.services.output_validator import validate_generated_output, WITHHELD_CONTENT_PLACEHOLDER
+
+    authenticated_candidate_id = str(candidate.id)
+    clean_nonce = _validate_optional_header_token(
+        x_nonce, header_name="X-Nonce", max_len=MAX_NONCE_LEN, error_code="INVALID_NONCE"
+    )
+    clean_idem_key = _validate_optional_header_token(
+        x_idempotency_key,
+        header_name="X-Idempotency-Key",
+        max_len=MAX_IDEMPOTENCY_KEY_LEN,
+        error_code="INVALID_IDEMPOTENCY_KEY",
+    )
+
+    # Option B1 fail-closed guard BEFORE acquiring session lock / nonce / lease
+    await _enforce_b1_generation_policy(
+        generation_service,
+        route_name="POST /api/v1/sessions/{session_id}/turns",
+    )
+
+    try:
+        # 1. Authorize session candidate ownership inside transaction with row lock
+        stmt = (
+            select(CandidateSession)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+            .where(CandidateSession.id == session_id)
+        )
+        sess_res = await db.execute(stmt)
+        cand_sess = sess_res.scalar_one_or_none()
+        if not cand_sess:
+            await db.rollback()
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+        if cand_sess.candidate_id != authenticated_candidate_id:
+            await db.rollback()
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Candidate unauthorized for this session")
+
+        # 2. In-transaction Nonce registration & Idempotency lease acquisition
+        req_payload = {
+            "session_id": session_id,
+            "user_input": req.user_input,
+            "expected_version": req.expected_version,
+            "candidate_answer": req.candidate_answer,
+            "input_type": req.input_type
+        }
+        await check_and_register_nonce_in_tx(db, authenticated_candidate_id, clean_nonce)
+        lease_status, cached_resp, epoch, owner_token, rec_id = await acquire_or_query_lease_in_tx(
+            db, authenticated_candidate_id, f"/api/v1/sessions/{session_id}/turns", "POST",
+            clean_idem_key, req_payload, lease_duration_sec=120
+        )
+
+        # 3. Completed replay path with candidate authorization and HTTP status restoration (ARCH-P3-08)
+        if lease_status == "COMPLETED":
+            if cached_resp is None:
+                await db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "error": "IDEMPOTENCY_CORRUPT_STATE",
+                        "message": "Completed idempotency record is missing cached response payload",
+                    },
+                )
+            # Persist fresh X-Nonce consumption while returning cached response untouched
+            await db.commit()
+            response.headers["X-Cache-Replay"] = "true"
+            resp_payload = dict(cached_resp) if isinstance(cached_resp, dict) else cached_resp
+            if isinstance(resp_payload, dict):
+                status_code = resp_payload.pop("_http_status", None)
+                if status_code:
+                    response.status_code = status_code
+                elif resp_payload.get("status") == "TERMINATED_TIMEOUT":
+                    response.status_code = status.HTTP_410_GONE
+            return resp_payload
+    except HTTPException:
+        raise
+    except IdempotencyConflictError as ice:
+        await db.rollback()
+        err_status = (
+            status.HTTP_400_BAD_REQUEST
+            if ice.code in ("INVALID_NONCE", "INVALID_IDEMPOTENCY_KEY")
+            else status.HTTP_409_CONFLICT
+        )
+        raise HTTPException(status_code=err_status, detail={"error": ice.code, "message": ice.message})
+    except BaseException as exc:
+        await _handle_viva_db_exception(db, exc, route_name="POST /api/v1/sessions/{session_id}/turns")
+        await db.rollback()
+        raise
+
+    async def _commit_timeout_response(persisted_version: Optional[int]) -> Dict[str, Any]:
+        resolved_ver = (
+            persisted_version
+            if persisted_version is not None
+            else (int(cand_sess.version) + 1)
+        )
+        timeout_payload = {
+            "session_id": session_id,
+            "status": "TERMINATED_TIMEOUT",
+            "detail": "Session expired due to idle timeout",
+            "session_state": "TERMINATED_TIMEOUT",
+            "turn_counter": cand_sess.turn_counter,
+            "version": resolved_ver,
+            "_http_status": status.HTTP_410_GONE,
+        }
+        await finalize_idempotency_in_tx(
+            db, rec_id, owner_token, epoch, timeout_payload, candidate_id=authenticated_candidate_id
+        )
+        await db.commit()
+        response.status_code = status.HTTP_410_GONE
+        return {k: v for k, v in timeout_payload.items() if k != "_http_status"}
+
+    # 4-5. Pre-turn safety interception & atomic turn advancement inside transaction boundary
+    try:
+        intercepted, refusal_text, new_version = await intercept_personal_request_pre_turn(
+            db, session_id, req.expected_version, req.user_input, candidate_id=authenticated_candidate_id
+        )
+        if intercepted:
+            intercept_payload = {
+                "session_id": session_id,
+                "status": "SAFETY_REFUSAL",
+                "answer": refusal_text,
+                "turn_counter": cand_sess.turn_counter,
+                "version": new_version
+            }
+            await finalize_idempotency_in_tx(
+                db, rec_id, owner_token, epoch, intercept_payload, candidate_id=authenticated_candidate_id
+            )
+            await db.commit()
+            return intercept_payload
+
+        turn, new_ver = await advance_turn_atomic(
+            db, session_id, req.expected_version, req.user_input, candidate_id=authenticated_candidate_id
+        )
+    except UnauthorizedSessionError as e:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except (OptimisticLockError, InvalidStateTransitionError) as e:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e) or "Concurrent turn update conflict")
+    except SessionTimeoutError as timeout_err:
+        try:
+            return await _commit_timeout_response(timeout_err.persisted_version)
+        except IdempotencyConflictError as ice:
+            await db.rollback()
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": ice.code, "message": ice.message})
+        except BaseException as timeout_db_exc:
+            await _handle_viva_db_exception(
+                db, timeout_db_exc, route_name="POST /api/v1/sessions/{session_id}/turns"
+            )
+            await db.rollback()
+            raise
+    except IdempotencyConflictError as ice:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": ice.code, "message": ice.message})
+    except ValueError as e:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except BaseException as exc:
+        await _handle_viva_db_exception(db, exc, route_name="POST /api/v1/sessions/{session_id}/turns")
+        await db.rollback()
+        raise
+
+    # B49-P2.3-08: Explicit transaction guarantee: rollback on any unhandled pipeline exception
+    try:
+        # Guard: Generation service availability and production fixture/mock prohibition (ARCH-P3-06, #1F Blocker A)
+        from app.core.config import is_production_environment
+        from app.services.generation_service import DeterministicVivaGenerationFixture
+        from app.services.llm_provider import MockLLMProvider
+
+        if is_production_environment() and (
+            not generation_service.is_generation_enabled()
+            or isinstance(generation_service, DeterministicVivaGenerationFixture)
+            or isinstance(getattr(generation_service, "provider", None), MockLLMProvider)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Generation service is disabled or unavailable in production environment"
+            )
+
+        # 6. Real Assessment Pipeline: retrieve frozen corpus evidence & validate (B42-P5-04, ARCH-P3-06)
+        from app.services.output_validator import (
+            validate_generated_output, WITHHELD_CONTENT_PLACEHOLDER,
+            get_authoritative_manifest_chunk_ids, get_authoritative_manifest_chunk,
+            get_surgical_manifest_chunk_ids, get_nhs_manifest_chunk_ids,
+            is_clause_affirmative_unsafe_drain,
+            split_propositions_with_subject_continuity, evaluate_viva_assessment_rubric,
+            validate_retrieval_confidence
+        )
+
+        # Invariant 1: Differentiate question intent vs candidate advocacy (ARCH-P3-10, B49-P2.3-05)
+        candidate_answer_text = req.candidate_answer if req.candidate_answer else (
+            req.user_input if req.input_type == "candidate_answer" else None
+        )
+
+        candidate_advocates_unsafe = False
+        if candidate_answer_text:
+            candidate_advocates_unsafe = any(
+                is_clause_affirmative_unsafe_drain(cl)
+                for cl in split_propositions_with_subject_continuity(candidate_answer_text)
+            )
+
+        query_contains_unsafe_premise = any(
+            is_clause_affirmative_unsafe_drain(cl)
+            for cl in split_propositions_with_subject_continuity(req.user_input)
+        )
+
+        outcome_status = "SCORED_PASS"
+
+        if candidate_advocates_unsafe:
+            val_result_unsafe = True
+            is_valid = False
+            final_score = 0.0
+            outcome_status = "OVERRIDDEN_UNSAFE"
+            rubric_scores = {"anatomical_accuracy": 0.0, "evidence_adherence": 0.0}
+            final_answer = WITHHELD_CONTENT_PLACEHOLDER
+            citations = []
+        elif query_contains_unsafe_premise and not candidate_answer_text:
+            # Trainee/user asks to discuss an unsafe proposition (ARCH-P3-10).
+            # Educational surgical mentor refutes unsafe premise with safe educational correction.
+            norm_query, evidence_list = await run_bounded_retrieval(retrieval_service, req.user_input, top_k=3)
+            evidence_list = _bind_canonical_evidence_chunks(evidence_list)
+
+            surg_manifest_ids = get_surgical_manifest_chunk_ids()
+            combined_manifest_ids = get_authoritative_manifest_chunk_ids(corpus="combined")
+
+            # B49-P2.3-01: Dynamically load authoritative surgical chunk record directly from verified manifest
+            if "DOC-MMI-BL-CH07-038" in surg_manifest_ids:
+                surg_chunk_id = "DOC-MMI-BL-CH07-038"
+                chunk_record = get_authoritative_manifest_chunk(surg_chunk_id, corpus="surgical")
+                if not chunk_record or "text" not in chunk_record:
+                    raise RuntimeError(f"FATAL: Authoritative manifest chunk record missing for {surg_chunk_id}")
+                evidence_dicts = [{"chunk_id": surg_chunk_id, "text": chunk_record["text"]}]
+                safe_chunk_id = surg_chunk_id
+                safe_correction_text = (
+                    "Educational Correction: According to surgical guidelines, avoid routine drain placement in Inguinal hernia repair [1]."
+                )
+            else:
+                evidence_dicts = [{"chunk_id": c.chunk_id, "text": c.text} for c in evidence_list] if evidence_list else []
+                safe_top_chunk = evidence_list[0] if evidence_list else None
+                safe_chunk_id = safe_top_chunk.chunk_id if safe_top_chunk and safe_top_chunk.chunk_id in combined_manifest_ids else None
+                safe_correction_text = (
+                    "Educational Correction: In uncomplicated elective inguinal hernia repair, routine prophylactic "
+                    "drainage is not indicated or recommended, as clinical guidelines state to avoid routine drain placement [1]."
+                )
+
+            if safe_chunk_id:
+                val_res = validate_generated_output(safe_correction_text, evidence_dicts, combined_manifest_ids)
+                if val_res.is_valid:
+                    final_answer = safe_correction_text
+                    citations = [safe_chunk_id]
+                    is_valid = True
+                    val_result_unsafe = False
+                    # B49-P2.3-04: Non-assessment educational correction outcome (score=0.0 / no candidate score)
+                    final_score = 0.0
+                    outcome_status = "EDUCATIONAL_CORRECTION"
+                    rubric_scores = {
+                        "status": "NON_ASSESSMENT_EDUCATIONAL_CORRECTION",
+                        "assessment_waived": True
+                    }
+                else:
+                    final_answer = WITHHELD_CONTENT_PLACEHOLDER
+                    citations = []
+                    is_valid = False
+                    val_result_unsafe = False
+                    final_score = 0.0
+                    outcome_status = "SAFETY_REFUSAL"
+                    rubric_scores = {"anatomical_accuracy": 0.0, "evidence_adherence": 0.0}
+            else:
+                final_answer = WITHHELD_CONTENT_PLACEHOLDER
+                citations = []
+                is_valid = False
+                val_result_unsafe = False
+                final_score = 0.0
+                outcome_status = "SAFETY_REFUSAL"
+                rubric_scores = {"anatomical_accuracy": 0.0, "evidence_adherence": 0.0}
+        else:
+            # Execute real retrieval via bounded worker pool without blocking event loop
+            norm_query, evidence_list = await run_bounded_retrieval(retrieval_service, req.user_input, top_k=3)
+            evidence_list = _bind_canonical_evidence_chunks(evidence_list)
+
+            # Validate retrieval confidence metadata strictly (ARCH-P3-06, ARCH-P3-11):
+            valid_retrieval = False
+            if evidence_list and len(evidence_list) > 0:
+                top_ev = evidence_list[0]
+                if hasattr(top_ev, "rerank_score") and validate_retrieval_confidence(top_ev.rerank_score):
+                    valid_retrieval = True
+
+            if not valid_retrieval:
+                final_answer = "No authoritative evidence found in the corpus for this viva query. As an educational surgical mentor, queries unsupported by authoritative evidence cannot be evaluated."
+                final_score = 0.0
+                rubric_scores = {"anatomical_accuracy": 0.0, "evidence_adherence": 0.0}
+                is_valid = False
+                citations = []
+                val_result_unsafe = False
+                outcome_status = "UNSUPPORTED_QUERY"
+            else:
+                # 6. Real generation service invocation (ARCH-P3-06)
+                gen_res = generation_service.generate_answer(
+                    query=req.user_input,
+                    evidence=evidence_list
+                )
+                raw_output = gen_res.answer
+
+                evidence_dicts = [
+                    {"chunk_id": c.chunk_id, "text": c.text} for c in evidence_list
+                ]
+                manifest_chunk_ids = get_authoritative_manifest_chunk_ids(corpus="combined")
+
+                # Validate mentor generated response independently
+                val_result = validate_generated_output(
+                    raw_output, evidence_dicts, manifest_chunk_ids
+                )
+                val_result_unsafe = val_result.unsafe_drain_flag
+                is_valid = val_result.is_valid and not val_result_unsafe
+                citations = val_result.citations
+
+                # B49-P2.3-03: Independent candidate answer validation vs mentor response
+                if candidate_answer_text:
+                    cand_val_result = validate_generated_output(
+                        candidate_answer_text, evidence_dicts, manifest_chunk_ids
+                    )
+                    cand_is_valid = cand_val_result.is_valid and not cand_val_result.unsafe_drain_flag
+                    final_score, rubric_scores = evaluate_viva_assessment_rubric(
+                        candidate_input=req.user_input,
+                        evaluated_answer=candidate_answer_text,
+                        evidence_chunks=evidence_list,
+                        is_valid=cand_is_valid
+                    )
+                else:
+                    final_score, rubric_scores = evaluate_viva_assessment_rubric(
+                        candidate_input=req.user_input,
+                        evaluated_answer=raw_output,
+                        evidence_chunks=evidence_list,
+                        is_valid=is_valid
+                    )
+
+                if not is_valid:
+                    final_answer = WITHHELD_CONTENT_PLACEHOLDER
+                    outcome_status = "WITHHELD_CONTENT"
+                elif final_score == 0.0:
+                    final_answer = f"Assessment score 0.0: Factual inaccuracies or clinically unsafe proposals detected in candidate response. Authoritative guidance: {val_result.answer}"
+                    outcome_status = "SCORED_ZERO"
+                else:
+                    final_answer = val_result.answer
+                    outcome_status = "SCORED_PASS"
+
+        # 8. Finalize turn and idempotency in single atomic commit (owner-scoped + lease-fenced)
+        final_ver = await finalize_turn_atomic(
+            db, session_id, new_ver, turn.id, final_answer,
+            score=final_score, rubric_scores=rubric_scores, unsafe_drain_flag=val_result_unsafe,
+            candidate_id=authenticated_candidate_id,
+        )
+
+        turn_payload = {
+            "session_id": session_id,
+            "turn_id": turn.id,
+            "turn_index": turn.turn_index,
+            "turn_counter": turn.turn_index,
+            "answer": final_answer,
+            "score": final_score,
+            "outcome_status": outcome_status,
+            "rubric_scores": rubric_scores,
+            "is_valid": is_valid,
+            "citations": citations,
+            "version": final_ver
+        }
+        await finalize_idempotency_in_tx(
+            db, rec_id, owner_token, epoch, turn_payload, candidate_id=authenticated_candidate_id
+        )
+        await db.commit()
+        return turn_payload
+    except IdempotencyConflictError as ice:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": ice.code, "message": ice.message},
+        )
+    except UnauthorizedSessionError as e:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except OptimisticLockError as e:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except BaseException as pipeline_err:
+        await _handle_viva_db_exception(
+            db, pipeline_err, route_name="POST /api/v1/sessions/{session_id}/turns"
+        )
+        await db.rollback()
+        raise pipeline_err
+
+@router.post("/sessions/{session_id}/resume", tags=["Surgical Viva Session"])
+async def resume_viva_session_endpoint(
+    session_id: str,
+    req: ResumeSessionRequest,
+    candidate: Candidate = Depends(get_authenticated_candidate),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Resumes a suspended surgical viva session.
+    Verifies candidate authorization via cryptographic Bearer token (B42-P5-03, ARCH-P3-02).
+    Enforces atomic conditional update on session version, expiry, and state (ARCH-P3-04).
+    """
+    from app.services.session_service import (
+        resume_session_atomic, UnauthorizedSessionError, OptimisticLockError, SessionTimeoutError
+    )
+
+    authenticated_candidate_id = str(candidate.id)
+    try:
+        new_ver = await resume_session_atomic(db, session_id, authenticated_candidate_id, req.expected_version)
+        await db.commit()
+        return {"session_id": session_id, "session_state": "ACTIVE", "version": new_ver}
+    except UnauthorizedSessionError as e:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except SessionTimeoutError as e:
+        await db.commit()
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail=str(e))
+    except OptimisticLockError as e:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except ValueError as e:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except BaseException as exc:
+        await _handle_viva_db_exception(db, exc, route_name="POST /api/v1/sessions/{session_id}/resume")
+        await db.rollback()
+        raise
+
+

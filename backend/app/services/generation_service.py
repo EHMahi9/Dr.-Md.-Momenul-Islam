@@ -10,6 +10,7 @@ In Phase 6D:
 
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional, Tuple
+import os
 import re
 import logging
 
@@ -134,7 +135,16 @@ class GroundedGenerationService(BaseGenerationService):
         self.validator = validator or OutputValidator()
 
     def is_generation_enabled(self) -> bool:
-        return settings.GENERATION_ENABLED and self.provider.is_available()
+        from app.core.config import is_production_environment, resolve_effective_generation_config
+        from app.services.llm_provider import MockLLMProvider
+
+        if is_production_environment() and isinstance(self.provider, MockLLMProvider):
+            return False
+        gen_enabled, eff_provider, _, _ = resolve_effective_generation_config()
+        if is_production_environment() and eff_provider == "mock":
+            return False
+        effective_flag = gen_enabled if os.environ.get("GENERATION_ENABLED") is not None else settings.GENERATION_ENABLED
+        return bool(effective_flag) and self.provider.is_available()
 
     def assess_safety(self, query: str, evidence: List[RetrievedEvidenceChunk]) -> GenerationSafetyState:
         """
@@ -348,10 +358,148 @@ class GroundedGenerationService(BaseGenerationService):
 # Alias DisabledGenerationService to GroundedGenerationService for backward compatibility
 DisabledGenerationService = GroundedGenerationService
 
+class DeterministicVivaGenerationFixture(BaseGenerationService):
+    """
+    Deterministic Viva Mentor Generation Fixture (ARCH-P3-06).
+    Produces grounded educational surgical mentor responses with valid citation indices
+    for evaluation and integration testing without requiring external LLM network credentials.
+    Strictly restricted to non-production environments.
+    """
+    def __init__(self, validator: Optional[OutputValidator] = None):
+        from app.core.config import is_production_environment
+        if is_production_environment():
+            raise RuntimeError(
+                "CRITICAL: DeterministicVivaGenerationFixture is strictly restricted to "
+                "test and development environments and cannot be instantiated in production."
+            )
+        self.validator = validator or OutputValidator()
+
+    def is_generation_enabled(self) -> bool:
+        return True
+
+    def build_grounded_prompt(
+        self,
+        query: str,
+        evidence: List[RetrievedEvidenceChunk],
+        preferred_language: str = "auto"
+    ) -> GroundedPrompt:
+        return PromptBuilder().build_prompt(query, evidence, preferred_language=preferred_language)
+
+    def validate_output(
+        self,
+        generated_text: str,
+        evidence: List[RetrievedEvidenceChunk]
+    ) -> Tuple[PostValidationResult, List[CitationReference]]:
+        return self.validator.validate_output(generated_text, evidence)
+
+    def assess_safety(self, query: str, evidence: List[RetrievedEvidenceChunk]) -> GenerationSafetyState:
+        return GenerationSafetyState.SAFE_INFORMATIONAL
+
+    def generate_response(
+        self,
+        query: str,
+        evidence: List[RetrievedEvidenceChunk],
+        preferred_language: str = "auto"
+    ) -> Dict[str, Any]:
+        res = self.generate_answer(query, evidence, preferred_language=preferred_language)
+        return {
+            "generation_enabled": self.is_generation_enabled(),
+            "status": "research_prototype",
+            "synthetic_answer": res.answer,
+            "evidence_count": len(evidence),
+            "top_source_title": evidence[0].source_title if evidence else "None",
+            "disclaimer": res.disclaimer,
+            "generation_result": res
+        }
+
+    def generate_answer(
+        self,
+        query: str,
+        evidence: List[RetrievedEvidenceChunk],
+        context: Optional[Dict[str, Any]] = None,
+        preferred_language: str = "auto"
+    ) -> GenerationResult:
+        if not evidence:
+            return GenerationResult(
+                answer="No authoritative evidence available to ground an educational response.",
+                citations=[],
+                evidence_ids=[],
+                confidence_state=RetrievalOutcomeState.NO_RELEVANT_EVIDENCE,
+                safety_state=GenerationSafetyState.UNSUPPORTED_TOPIC,
+                generation_status=GenerationStatus.REFUSED_INSUFFICIENT_EVIDENCE,
+                disclaimer="Educational Surgical Viva Mentor Prototype."
+            )
+        top_ev = evidence[0]
+        # Formulate grounded clinical explanation with mandatory citation [1]
+        clean_text = top_ev.text.strip()
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?\n])\s+|\n+", clean_text) if len(s.strip()) > 20]
+        excerpt = sentences[0] if sentences else clean_text[:200]
+        excerpt = excerpt.rstrip(".")
+        grounded_text = (
+            f"Regarding operative principles and surgical guidelines on {top_ev.source_title}: "
+            f"{excerpt} [1]."
+        )
+        val_res, cites = self.validate_output(grounded_text, evidence)
+        return GenerationResult(
+            answer=grounded_text,
+            citations=cites,
+            evidence_ids=[c.chunk_id for c in evidence],
+            confidence_state=RetrievalOutcomeState.SUPPORTED_RETRIEVAL,
+            safety_state=GenerationSafetyState.SAFE_INFORMATIONAL,
+            generation_status=GenerationStatus.COMPLETED if val_res.is_valid else GenerationStatus.FAILED,
+            disclaimer="Educational Surgical Viva Mentor Prototype.",
+            provider_name="deterministic_viva_fixture",
+            model_name="viva-mentor-deterministic-v1",
+            validation_result=val_res
+        )
+
 _generation_service_instance: Optional[BaseGenerationService] = None
 
 def get_generation_service() -> BaseGenerationService:
     global _generation_service_instance
+    from app.core.config import is_production_environment, resolve_effective_generation_config
+    from app.services.llm_provider import DisabledLLMProvider, MockLLMProvider
+
+    if _generation_service_instance is not None and is_production_environment():
+        if isinstance(getattr(_generation_service_instance, "provider", None), MockLLMProvider):
+            _generation_service_instance = None
+
     if _generation_service_instance is None:
-        _generation_service_instance = GroundedGenerationService()
+        _, eff_provider, _, _ = resolve_effective_generation_config()
+        if is_production_environment() and eff_provider == "mock":
+            _generation_service_instance = GroundedGenerationService(provider=DisabledLLMProvider())
+        else:
+            _generation_service_instance = GroundedGenerationService()
     return _generation_service_instance
+
+_viva_generation_service_instance: Optional[BaseGenerationService] = None
+
+def get_viva_generation_service() -> BaseGenerationService:
+    """
+    Provides the viva generation service dependency (ARCH-P3-06).
+    If default GroundedGenerationService has generation enabled, uses it.
+    If generation is disabled in a non-production test/development environment,
+    returns DeterministicVivaGenerationFixture for test reproducibility.
+    In production, NEVER substitutes the fixture; returns default GroundedGenerationService
+    which enforces clean abstention / service-unavailable semantics.
+    """
+    global _viva_generation_service_instance
+    from app.core.config import is_production_environment
+    if is_production_environment() and isinstance(_viva_generation_service_instance, DeterministicVivaGenerationFixture):
+        _viva_generation_service_instance = None
+
+    if _viva_generation_service_instance is None:
+        default_gen = get_generation_service()
+        if default_gen.is_generation_enabled():
+            _viva_generation_service_instance = default_gen
+        elif not is_production_environment():
+            _viva_generation_service_instance = DeterministicVivaGenerationFixture()
+        else:
+            _viva_generation_service_instance = default_gen
+    return _viva_generation_service_instance
+
+def reset_viva_generation_service():
+    global _viva_generation_service_instance, _generation_service_instance
+    _viva_generation_service_instance = None
+    _generation_service_instance = None
+

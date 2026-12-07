@@ -1,0 +1,150 @@
+{
+  "provenance_version": "V3.7",
+  "generated_date": "2026-11-24",
+  "git_repo": {
+    "commit_sha": "a6b4497986e5be4e7640d02b98525b0251de2797",
+    "short_sha": "a6b4497",
+    "branch": "phase-2-dual-corpus-router",
+    "status": "CLEAN"
+  },
+  "git_worktree": {
+    "commit_sha": "220c64485acdf583998058bdcefa10543acea292",
+    "short_sha": "220c644",
+    "branch": "phase-3-contracts",
+    "base_commit": "a6b4497986e5be4e7640d02b98525b0251de2797"
+  },
+  "frozen_artifacts": {
+    "canonical_surgical_embeddings": {
+      "path": "backend/app/data/dr_momenul_surgical_embeddings.npy",
+      "expected_sha256": "BAB7702658BB5C87248B991659D987150A280BC944C2E50863786E0098A01BD1",
+      "status": "VERIFIED_MATCH"
+    },
+    "canonical_surgical_manifest": {
+      "path": "backend/app/data/dr_momenul_surgical_corpus_manifest.json",
+      "expected_sha256": "8A886B18366C91110A860D9C8C75E5F88CDBFE6DBB3F2F03EE6E75F643EC8C72",
+      "status": "VERIFIED_MATCH"
+    }
+  },
+  "abbur_book_preservation": {
+    "path": "D:\\Abbur Book",
+    "exists": true,
+    "is_directory": true,
+    "traversal_performed": false,
+    "status": "UNTOUCHED_ZERO_ACCESS_PRESERVED"
+  },
+  "manifest_self_exclusion_policy": "preservation_manifest.json is the authoritative root manifest container and is explicitly self-excluded from its own internal archive_manifest dictionary to eliminate circular hashing paradox. Its authoritative SHA-256 digest is published in the release record/dossier and sealed by the outer ZIP archive SHA-256.",
+  "archive_manifest": {
+    "assessment_token.py": {
+      "size_bytes": 5540,
+      "sha256": "E3672A012A7520797FCD3615441A17C1CC866087C9891E4FC5869D66845CC483"
+    },
+    "auth_session_manager.py": {
+      "size_bytes": 16582,
+      "sha256": "4609984B83EB37E4BA0735956742DC353C64241F487CE4C16605049C5A3BB170"
+    },
+    "classify_418_chunks.py": {
+      "size_bytes": 4906,
+      "sha256": "3A47731D24DA3424195DB21A21A78DFE5A633C42A820E5E4AFD78C4EDD821463"
+    },
+    "data_contracts.py": {
+      "size_bytes": 23239,
+      "sha256": "85984245F528A92D1C29B5D0A012A16A89F8A970F4327FFFF344C25CF6A928AE"
+    },
+    "drain_evaluator.py": {
+      "size_bytes": 32368,
+      "sha256": "EB784E70553F9DCF5ACDDD0CFD65243943544644AC9B21588D7BD0336A61AE08"
+    },
+    "emergency_router.py": {
+      "size_bytes": 18908,
+      "sha256": "73A3303781F270E0FAFEBAC691BC2660F6B0D9C8256E2936D9A36DB9BF8E994C"
+    },
+    "evidence_api_router.py": {
+      "size_bytes": 20432,
+      "sha256": "69F8B601C4C4366CF87A8143CA6A3CB84304193308163748A93AC28CB55E5D78"
+    },
+    "frontend_audio_contract.py": {
+      "size_bytes": 2515,
+      "sha256": "75AD88A5A041CB4DC3CDAD041971D10E3DEA9B2744685D0705E4E35A1B3A174C"
+    },
+    "frontend_package_fixture.json": {
+      "size_bytes": 641,
+      "sha256": "81B27702983A2FE0ACDA43802C393CA228AB06228B4053D41A7C8FC17445AFEE"
+    },
+    "general_evaluator.py": {
+      "size_bytes": 3768,
+      "sha256": "44209334CE119390F9BD446A2BD9C53392AEC38A803AD0AE4FCEF68C07205CE7"
+    },
+    "generate_traceability_and_preservation.py": {
+      "size_bytes": 21217,
+      "sha256": "F02DFC04129DA8E8193543ADD29EE16C98D3FD4E322CA2A2ECBA9BB826EACC14"
+    },
+    "idempotency_manager.py": {
+      "size_bytes": 12146,
+      "sha256": "1E62489F3D1EA70C7858A0793B2593D0058C4281BD46E4B47D1FFED192C3A390"
+    },
+    "manifest_fixture.json": {
+      "size_bytes": 844788,
+      "sha256": "75D169CDB88D80C11E329EDF1FA8DCED2AD479D4836C1C7215AAA1247D885DBB"
+    },
+    "path_resolver.py": {
+      "size_bytes": 1653,
+      "sha256": "85B4F9DD493B24C04BA7529FA1D4512E46A4108325B547F2D9D7E08423CC427F"
+    },
+    "pytest.ini": {
+      "size_bytes": 48,
+      "sha256": "AB5D07FFEB2FCED64142D3E3E4F5E28D1A22C53EFFB6384444F3D6A9C1190EBC"
+    },
+    "state_machine.py": {
+      "size_bytes": 18002,
+      "sha256": "EFDF8DAA9FDBAB65E3A0A4258E272B1064D4A36C4EEEEBA4739810D92F994A1B"
+    },
+    "surgical_418_classification_mapping.json": {
+      "size_bytes": 200355,
+      "sha256": "329B77A09AEF21BA35E6519B881C603405A28A4243999ADA54E9239127E82C39"
+    },
+    "test_p0_1_auth_session_contract.py": {
+      "size_bytes": 18997,
+      "sha256": "147D7295D4C5D415E0240DD008B0C05E679D7BF8D1253FA538E85E4D8A4294B4"
+    },
+    "test_p0_2_data_contracts_and_scoring.py": {
+      "size_bytes": 18100,
+      "sha256": "5C24ADC2B1BF8E3A221E57CD3666838857A7DDF731F6A2430CAB8B98088A9B37"
+    },
+    "test_p0_3_unsafe_drain_evidence.py": {
+      "size_bytes": 32603,
+      "sha256": "9A05A54CCF5207B7D16F642FDBB8F05B499CB86B610F380456228A37CC90D090"
+    },
+    "test_p0_4_corpus_classification.py": {
+      "size_bytes": 3188,
+      "sha256": "4522519F711C9CBF3DE29A4C67FC356546CA00B9A57742859B03EC3B70C12CA4"
+    },
+    "test_p0_5_idempotency_leases.py": {
+      "size_bytes": 13255,
+      "sha256": "32E0E0E7B80A570D350FADE0405B9114CEF56EF07713292DA0826FA611EB8124"
+    },
+    "test_p1_1_state_machine_4d.py": {
+      "size_bytes": 18126,
+      "sha256": "3DB17AECD595233D8F8DE7095F48F6AD3352D6CA97097A16EAF9642EDC594D1A"
+    },
+    "test_p1_2_evidence_api_hardening.py": {
+      "size_bytes": 38949,
+      "sha256": "673947B009B67C05176E8D0002EC4A8213221617CC697151DCF18B310B2DDA01"
+    },
+    "test_p1_3_emergency_routing_expanded.py": {
+      "size_bytes": 13167,
+      "sha256": "717A2AF1D526E73D825432F0180EBF0CFC302E86DE4C784DB2D895D0134ACA40"
+    },
+    "test_p1_4_frontend_and_audio_contract.py": {
+      "size_bytes": 3576,
+      "sha256": "002658F2F4341978AF32341FC3796E481C3B8F4B5ABCF69B8E33B6F2808EB7D0"
+    },
+    "test_p1_5_traceability_and_preservation.py": {
+      "size_bytes": 4901,
+      "sha256": "D761A147DB2993A5AA7F52A30532FBA477654665184ABAE059BC7CAA896F448B"
+    },
+    "PHASE_3_STAGE_3_1_PRESERVATION_AND_TRACEABILITY_REPORT.md": {
+      "size_bytes": 12917,
+      "sha256": "83059B35A67A54532475595794383985B101282DA53E05C1AAE9BAAB59737124"
+    }
+  }
+}

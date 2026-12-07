@@ -4,14 +4,19 @@ This service encapsulates the frozen experimental retrieval candidate.
 """
 
 from abc import ABC, abstractmethod
+import hashlib
 from typing import List, Dict, Any, Tuple, Optional
 import json
 import os
 import re
 import numpy as np
-from sentence_transformers import SentenceTransformer, CrossEncoder
+try:
+    from sentence_transformers import SentenceTransformer, CrossEncoder
+except ImportError:
+    SentenceTransformer = None
+    CrossEncoder = None
 
-from app.core.config import settings
+from app.core.config import FROZEN_NHS_CORPUS_MANIFEST_SHA256, settings, is_production_environment
 from app.schemas.api_models import RetrievedEvidenceChunk
 
 # Track A Unicode-Safe Procedural Normalization (Frozen Candidate)
@@ -195,6 +200,131 @@ class BaseRetrievalService(ABC):
         """Return total chunks indexed."""
         pass
 
+APPROVED_HF_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
+    "intfloat/multilingual-e5-small": {
+        "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+        "files": {
+            "1_Pooling/config.json": "987f7a67a38fa564c849bb5d277c52ab9088a84368fc0be31a354125aebb12a0",
+            "README.md": "0038de97aee16258cecbad7ffda4b4febd6953e747a00e0ddbc8e6ed241e9c1c",
+            "config.json": "69137736cab8b8903a07fe8afaafdda25aac55415a12a55d1bffa9f581abf959",
+            "model.safetensors": "1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477",
+            "modules.json": "c6e29747481e8b5dd2b58401966aeac910de39092f90cda9a704b1545f902b04",
+            "sentence_bert_config.json": "948201d8329907aae938fa62f9ceeed53f5694dacc2b87b9f3b78b37ee986529",
+            "sentencepiece.bpe.model": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+            "special_tokens_map.json": "d05497f1da52c5e09554c0cd874037a083e1dc1b9cfd48034d1c717f1afc07a7",
+            "tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+            "tokenizer_config.json": "a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b",
+        },
+    },
+    "BAAI/bge-reranker-v2-m3": {
+        "revision": "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e",
+        "files": {
+            "config.json": "13dcd6c31d9fec9d1d8e158702072f62d7fa7d312a64b9fe057bec9a08cfe41a",
+            "model.safetensors": "d9e3e081faff1eefb84019509b2f5558fd74c1a05a2c7db22f74174fcedb5286",
+            "sentencepiece.bpe.model": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+            "special_tokens_map.json": "8c785abebea9ae3257b61681b4e6fd8365ceafde980c21970d001e834cf10835",
+            "tokenizer.json": "69564b696052886ed0ac63fa393e928384e0f8caada38c1f4864a9bfbf379c15",
+            "tokenizer_config.json": "7e4c1cc848840aeccdd763458c18dd525eb0f795c992e00ebe9c28554e7db2d4",
+        },
+    },
+}
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _resolve_approved_snapshot_dir(model_id: str) -> Tuple[str, str, Dict[str, str]]:
+    """
+    Resolves strictly the exact pinned cache snapshot directory for an approved model ID.
+    Never accepts arbitrary local or relative working-directory paths before consulting APPROVED_HF_MODEL_SPECS.
+    """
+    spec = APPROVED_HF_MODEL_SPECS.get(model_id)
+    if spec is None:
+        raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Unapproved model identifier '{model_id}'")
+
+    approved_rev = spec["revision"]
+    hub_root = os.environ.get("HF_HUB_CACHE") or os.path.join(
+        os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")),
+        "hub",
+    )
+    snap_dir = os.path.join(hub_root, f"models--{model_id.replace('/', '--')}", "snapshots", approved_rev)
+    if not os.path.isdir(snap_dir):
+        raise RuntimeError(
+            f"SECURITY_MODEL_CHECK_FAILED: Approved local snapshot missing for {model_id} "
+            f"(revision={approved_rev})"
+        )
+    return snap_dir, approved_rev, spec["files"]
+
+
+def _verify_hf_snapshot_safety(model_id: str) -> str:
+    """
+    Validates local HuggingFace model snapshot contents before loading:
+    - Requires an exact approved model ID and pinned local cache snapshot revision (no CWD/arbitrary
+      directory bypass and no silent remote Hub fallback).
+    - Rejects ANY unlisted files (e.g., optional generation/tokenizer configs, custom *.py modules,
+      or pickle checkpoints .bin/.pt/.pth/.pkl/.ckpt).
+    - Enforces built-in sentence_transformers.models.* entries in modules.json (PYSEC-2026-4164 mitigation).
+    - Verifies exact SHA-256 digests of every file inside the closed snapshot allowlist.
+    Returns verified local snapshot directory path.
+    """
+    snap_dir, _approved_rev, expected_files = _resolve_approved_snapshot_dir(model_id)
+
+    has_safetensors = False
+    actual_rel_files = set()
+    for root, _dirs, files in os.walk(snap_dir):
+        for fname in files:
+            low = fname.lower()
+            if low.endswith(".py"):
+                raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Disallowed Python file '{fname}' in model snapshot")
+            if low.endswith((".bin", ".pt", ".pth", ".pkl", ".pickle", ".ckpt")):
+                raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Disallowed pickle checkpoint '{fname}' in model snapshot")
+            if low.endswith(".safetensors"):
+                has_safetensors = True
+            rel_path = os.path.relpath(os.path.join(root, fname), snap_dir).replace(os.sep, "/")
+            actual_rel_files.add(rel_path)
+
+    if not has_safetensors:
+        raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Missing safetensors weights in snapshot for {model_id}")
+
+    unlisted = sorted(actual_rel_files - set(expected_files.keys()))
+    if unlisted:
+        raise RuntimeError(
+            f"SECURITY_MODEL_CHECK_FAILED: Unlisted file(s) in approved model snapshot for {model_id}: {unlisted}"
+        )
+
+    modules_path = os.path.join(snap_dir, "modules.json")
+    if os.path.isfile(modules_path):
+        with open(modules_path, "r", encoding="utf-8") as mf:
+            modules_cfg = json.load(mf)
+        if not isinstance(modules_cfg, list):
+            raise RuntimeError("SECURITY_MODEL_CHECK_FAILED: Invalid modules.json structure")
+        for mod in modules_cfg:
+            mod_type = mod.get("type", "") if isinstance(mod, dict) else ""
+            if not isinstance(mod_type, str) or not mod_type.startswith("sentence_transformers.models."):
+                raise RuntimeError(
+                    f"SECURITY_MODEL_CHECK_FAILED: Untrusted module class '{mod_type}' in modules.json"
+                )
+
+    for rel_path, expected_sha in expected_files.items():
+        full_path = os.path.join(snap_dir, rel_path)
+        if not os.path.isfile(full_path):
+            raise RuntimeError(
+                f"SECURITY_MODEL_CHECK_FAILED: Required model file '{rel_path}' missing in {model_id}"
+            )
+        actual_sha = _sha256_file(full_path)
+        if actual_sha != expected_sha:
+            raise RuntimeError(
+                f"SECURITY_MODEL_CHECK_FAILED: Digest mismatch for '{rel_path}' in {model_id}"
+            )
+
+    return snap_dir
+
+
 class FrozenDualAnchorRetrievalService(BaseRetrievalService):
     """
     Production prototype wrapper around Strategy 5 with Promoted Candidate B:
@@ -206,23 +336,85 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
     def __init__(self):
         print(f"[RetrievalService] Initializing {settings.RETRIEVAL_STRATEGY} with active candidate: {settings.ACTIVE_RETRIEVAL_CANDIDATE}...")
         
-        # 1. Load Corpus
-        if not os.path.exists(settings.CORPUS_MANIFEST_PATH):
-            raise FileNotFoundError(f"Corpus manifest missing at: {settings.CORPUS_MANIFEST_PATH}")
-            
-        with open(settings.CORPUS_MANIFEST_PATH, "r", encoding="utf-8") as f:
-            self.chunks = json.load(f)
+        # 1. Load & Verify Approved NHS Corpus Manifest from a single byte read (no TOCTOU race)
+        manifest_path = os.path.abspath(
+            os.environ.get("CORPUS_MANIFEST_PATH") or settings.CORPUS_MANIFEST_PATH
+        )
+        if not os.path.exists(manifest_path):
+            raise FileNotFoundError(f"Corpus manifest missing at: {manifest_path}")
+
+        with open(manifest_path, "rb") as f:
+            raw_manifest_bytes = f.read()
+
+        manifest_sha256 = hashlib.sha256(raw_manifest_bytes).hexdigest().lower()
+        if manifest_sha256 != FROZEN_NHS_CORPUS_MANIFEST_SHA256:
+            raise RuntimeError(
+                f"APPROVED_CORPUS_MANIFEST_MISMATCH: Corpus manifest digest {manifest_sha256} does not match "
+                f"approved digest {FROZEN_NHS_CORPUS_MANIFEST_SHA256}"
+            )
+        self.manifest_path = manifest_path
+        self.manifest_sha256 = manifest_sha256
+        self.chunks = json.loads(raw_manifest_bytes.decode("utf-8"))
             
         self.chunks_by_id = {c["chunk_id"]: c for c in self.chunks}
         source_count = len(set(c["parent_source_id"] for c in self.chunks))
         print(f"[RetrievalService] Loaded {len(self.chunks)} corpus chunks across {source_count} NHS documents.")
         
-        # 2. Load Neural Models on CPU
-        print(f"[RetrievalService] Loading dense model: {settings.DENSE_MODEL_NAME}...")
-        self.dense_model = SentenceTransformer(settings.DENSE_MODEL_NAME, device="cpu")
-        
-        print(f"[RetrievalService] Loading cross-encoder: {settings.RERANKER_MODEL_NAME}...")
-        self.reranker = CrossEncoder(settings.RERANKER_MODEL_NAME, device="cpu")
+        # 2. Load Neural Models on CPU (fail closed in production; test/dev fallback otherwise)
+        if (SentenceTransformer is None or CrossEncoder is None) and is_production_environment():
+            raise RuntimeError(
+                "CRITICAL: Required neural retrieval dependencies (sentence_transformers) "
+                "are unavailable in production environment; refusing silent downgrade."
+            )
+
+        if SentenceTransformer is not None:
+            print(f"[RetrievalService] Loading dense model: {settings.DENSE_MODEL_NAME}...")
+            dense_snap_dir = _verify_hf_snapshot_safety(settings.DENSE_MODEL_NAME)
+            self.dense_model = SentenceTransformer(
+                dense_snap_dir,
+                device="cpu",
+                trust_remote_code=False,
+                local_files_only=True,
+                model_kwargs={"use_safetensors": True},
+            )
+        else:
+            print("[RetrievalService] WARNING: Using non-clinical test/dev fallback dense encoder (sentence_transformers unavailable).")
+            class _DevFallbackDenseModel:
+                def encode(self, texts, normalize_embeddings=True):
+                    import hashlib
+                    embs = []
+                    for t in texts:
+                        h = hashlib.sha256(t.encode("utf-8")).digest()
+                        vec = np.frombuffer(h * 12, dtype=np.uint8)[:384].astype(np.float32)
+                        norm = np.linalg.norm(vec) or 1.0
+                        embs.append(vec / norm)
+                    return np.array(embs, dtype=np.float32)
+            self.dense_model = _DevFallbackDenseModel()
+
+        if CrossEncoder is not None:
+            print(f"[RetrievalService] Loading cross-encoder: {settings.RERANKER_MODEL_NAME}...")
+            rerank_snap_dir = _verify_hf_snapshot_safety(settings.RERANKER_MODEL_NAME)
+            self.reranker = CrossEncoder(
+                rerank_snap_dir,
+                device="cpu",
+                max_length=512,
+                trust_remote_code=False,
+                local_files_only=True,
+                automodel_args={"use_safetensors": True},
+            )
+        else:
+            print("[RetrievalService] WARNING: Using non-clinical test/dev fallback cross-encoder (sentence_transformers unavailable).")
+            class _DevFallbackCrossEncoder:
+                def predict(self, pairs, batch_size=8):
+                    STOPWORDS = {"in", "a", "the", "and", "or", "of", "for", "to", "is", "are", "on", "with", "at", "by", "from", "what", "how", "discuss", "please", "can", "you", "tell", "me", "about"}
+                    scores = []
+                    for q, t in pairs:
+                        q_words = {w for w in re.findall(r"\w+", q.lower()) if w not in STOPWORDS and len(w) > 2}
+                        t_words = {w for w in re.findall(r"\w+", t.lower()) if w not in STOPWORDS and len(w) > 2}
+                        overlap = len(q_words & t_words) / max(1, len(q_words)) if q_words else 0.0
+                        scores.append(float(overlap))
+                    return scores
+            self.reranker = _DevFallbackCrossEncoder()
         
         # 3. Pre-encode Passages
         print("[RetrievalService] Pre-encoding corpus passages...")
@@ -241,6 +433,9 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
         
     def get_chunk_count(self) -> int:
         return len(self.chunks)
+
+    def get_manifest_sha256(self) -> str:
+        return self.manifest_sha256
         
     def retrieve(self, query: str, top_k: int = 5) -> Tuple[str, List[RetrievedEvidenceChunk]]:
         # Step 1: Normalization (Promoted Candidate B)
@@ -255,7 +450,7 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
         
         # Step 3: Cross-Encoder Reranking (Optimized non-semantic sub-batching to eliminate padding overhead)
         pairs = [[query, self.chunks_by_id[cid]["text"]] for cid in candidate_cids]
-        raw_rerank_scores = self.reranker.predict(pairs, batch_size=8, max_length=512)
+        raw_rerank_scores = self.reranker.predict(pairs, batch_size=8)
         
         # Step 4: Overview Debiasing (0.85x) & Dual Anchor Fusion
         adjusted_scores = []
@@ -292,7 +487,7 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
                 source_title=clean_title,
                 source_url=c_info["requested_url"],
                 text=c_info["text"],
-                rerank_score=round(float(adjusted_scores[i]), 4),
+                rerank_score=round(min(1.0, max(0.0, float(adjusted_scores[i]))), 4),
                 raw_dense_score=round(float(candidate_dense_scores[i]), 4),
                 lexical_overlap=round(float(token_overlaps[i]), 4)
             ))

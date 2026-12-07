@@ -309,9 +309,9 @@ erDiagram
 
 ---
 
-## 7. Domain C — Application Data (TO BE DECIDED)
+## 7. Domain C — Application Data (Viva session schema implemented; generic history TBD)
 
-Conversation and session persistence are currently **TO BE DECIDED** (FR-11, PR-05).
+The clinical-viva session schema is implemented in the backend's seven Alembic-managed application tables. Generic user-facing `Conversation`/`Message` history remains **TO BE DECIDED** (FR-11, PR-05) and is not implied by the viva session model below.
 
 ### 7.1 Conversation (Conditional)
 
@@ -334,30 +334,38 @@ If conversation context is eventually implemented:
 | `created_at` | datetime | Yes | Message timestamp. |
 
 **Conditions for implementation:**
-* Do **not** assume conversation persistence is required until requirements justify it.
-* Do **not** store conversation data without a documented purpose (PR-05).
+* Do **not** assume generic conversation persistence is required until requirements justify it.
+* Do **not** store generic conversation data without a documented purpose (PR-05).
 * Any stored health-related content must follow privacy and retention requirements (PR-01–PR-05).
-* Retention policy must be defined **before** persistent conversation storage is implemented.
+* A separate retention policy must be defined before generic persistent `Conversation`/`Message` storage is implemented.
 
 | Item | Status |
 |---|---|
-| Conversation persistence requirement | **TO BE DECIDED** (FR-11) |
-| Data retention policy | **TO BE DECIDED** (PR-05) |
+| Generic conversation-history persistence | **TO BE DECIDED** (FR-11) |
+| Viva session/turn/evaluation retention | RC policy: preserve the existing 30-day eligibility semantics; bounded committed purge batches |
+| Idempotency-record retention | RC policy: purge only at least 30 days after `lease_expires_at`; preserve active/in-grace records |
+| Orphaned candidates | Retain; no automatic deletion |
+| Emergency-audit retention | No automatic purge; clinical-audit retention period remains unresolved |
 
 ---
 
-### 7.3 Session Data (TO BE DECIDED)
+### 7.3 Clinical-Viva Session Data (Implemented; authentication details remain limited)
 
-Authentication is currently undecided. Therefore:
+The current viva feature persists pseudonymous candidates, candidate sessions, turns, evaluations, idempotency records, nonce-ledger entries, and emergency-audit records in the application schema. This is not a general account, profile, medical-history, or user-facing conversation-history system.
 
-* Do **not** design a full user-account schema.
-* Do **not** create password, profile, role, or medical-history tables.
-* If anonymous sessions are needed, model only the minimum necessary information.
+* Do **not** add password, profile, role, or medical-history tables without separate approval.
+* Candidate identifiers remain pseudonymous; orphaned candidate rows are retained and are not automatically purged.
+* Candidate sessions are eligible for cleanup when `expires_at <= now` or `created_at <= now - 30 days`; session deletion preserves existing turn/evaluation cascade semantics.
+* Session cleanup is performed in bounded, independently committed batches. PostgreSQL uses `FOR UPDATE SKIP LOCKED`; a failed batch does not undo earlier committed batches.
+* Idempotency records are eligible only when `lease_expires_at <= now - 30 days`. Active and in-grace records are retained.
+* `emergency_audits` are separate from session PII retention; session deletion sets their `session_id` to null, and no automatic audit purge or clinical-audit retention period is defined.
+* The `viva_auth_sessions.db` and `viva_idempotency.db` SQLite sidecars remain outside Alembic migrations.
 
 | Item | Status |
 |---|---|
-| Authentication mechanism | **TO BE DECIDED** |
-| Session model | **TO BE DECIDED** |
+| Authentication mechanism | **TO BE DECIDED** beyond the current pseudonymous viva token/session contract |
+| Clinical-viva session model | Implemented and PostgreSQL-managed by Alembic |
+| Generic conversation-history model | **TO BE DECIDED** (FR-11) |
 
 ---
 
@@ -511,10 +519,10 @@ This enables the system to know which version of a document was used when a resp
 |---|---|---|
 | Minimize identifying information | Do not collect names, addresses, or demographics unless a documented requirement justifies it. | PR-01, PR-02 |
 | No default patient profile | Do not create a patient profile schema by default. | PR-02 |
-| No permanent health question storage without purpose | Do not store health questions permanently without a documented purpose and retention strategy. | PR-05 |
+| No permanent health question storage without purpose | Do not store health questions permanently without a documented purpose and retention strategy. The implemented viva session/turn records use the approved RC retention rules; generic conversation history remains unapproved. | PR-05 |
 | Protect logs | Logs must not expose sensitive user health content unnecessarily. | PR-04 |
 | Protect credentials | API keys and database credentials must never appear in data model records or knowledge-base metadata. | PR-03, NFR-06 |
-| Retention policies first | Define retention policies **before** implementing persistent conversation/session storage. | PR-05 |
+| Retention policies first | An RC policy exists for viva sessions and idempotency records; a separate retention policy is still required **before** implementing generic persistent `Conversation`/`Message` storage or defining a clinical-audit retention period. | PR-05 |
 
 ---
 
@@ -655,11 +663,11 @@ The initial data model does **NOT** include:
 
 | Item | Related Section | Status |
 |---|---|---|
-| Persistence technology (file, SQLite, relational DB) | §13 | TO BE DECIDED |
+| Persistence technology (file, SQLite, relational DB) | §13 | PostgreSQL + Alembic implemented for the application schema; SQLite remains non-production/test only |
 | Vector database for embeddings | §3.2, §13 | TO BE DECIDED |
 | Embedding storage format | §3.2 | TO BE DECIDED |
 | Conversation storage requirement | §7.1 | TO BE DECIDED (FR-11) |
-| Data retention policy | §7.1 | TO BE DECIDED (PR-05) |
+| Data retention policy | §7.1 | Viva session/idempotency RC policy defined; generic conversation history and clinical-audit retention **TO BE DECIDED** (PR-05) |
 | Session / authentication model | §7.3 | TO BE DECIDED |
 | Evaluation persistence format | §8 | TO BE DECIDED |
 | Knowledge-base versioning strategy | §9 | TO BE DECIDED |

@@ -145,7 +145,7 @@
 | **PR-02** | The system shall not require users to enter identifying information simply to ask a general health question, unless later justified by a documented requirement. | REQUIRED |
 | **PR-03** | API keys and credentials must remain private and must never be exposed to the frontend or committed to source control. | REQUIRED |
 | **PR-04** | Logs must avoid exposing sensitive user information unnecessarily. | REQUIRED |
-| **PR-05** | Any stored conversation data must have a documented purpose and retention strategy. The exact data-retention policy is *To Be Decided*. | REQUIRED / TO BE DECIDED (policy) |
+| **PR-05** | Any stored conversation/session data must have a documented purpose and retention strategy. RC session/turn/evaluation cleanup preserves the existing 30-day eligibility semantics (`expires_at <= now` or `created_at <= now - 30 days`) and deletes in bounded committed batches. Idempotency records become eligible only at least 30 days after `lease_expires_at`; active and in-grace records are retained. Orphaned candidates are retained, and `emergency_audits` have no automatic purge or assigned retention period. Broader conversation-history and clinical-audit retention remain unresolved; these RC rules are not a production service guarantee. | REQUIRED / RC POLICY APPROVED; production/privacy scope remains gated |
 
 ---
 
@@ -184,4 +184,4 @@ All requirement identifiers (FR-xx, SR-xx, NFR-xx, KB-xx, AI-xx, UI-xx, BE-xx, S
 | Measurable performance target (NFR-03) | TO BE DECIDED (after prototype) |
 | Approved medical source list (KB) | TO BE DECIDED (after research) |
 | LLM provider / model (AI-06) | TO BE DECIDED |
-| Data-retention policy (PR-05) | TO BE DECIDED |
+| Data-retention policy (PR-05) | RC session/idempotency policy approved; broader conversation history and emergency-audit retention remain TO BE DECIDED |
