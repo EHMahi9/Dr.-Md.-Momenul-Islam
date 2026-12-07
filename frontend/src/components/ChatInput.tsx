@@ -4,6 +4,8 @@ import { Send, Loader2, Globe } from 'lucide-react';
 interface ChatInputProps {
   onSendMessage: (msg: string, preferredLang: string) => void;
   isLoading: boolean;
+  responseLang: 'auto' | 'bn' | 'en';
+  onResponseLangChange: (lang: 'auto' | 'bn' | 'en') => void;
 }
 
 const QUICK_PROMPTS = [
@@ -13,9 +15,13 @@ const QUICK_PROMPTS = [
   { label: 'Nosebleed', text: 'nak die rokt porce koto minute chepe rakhbo?' }
 ];
 
-export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, isLoading }) => {
+export const ChatInput: React.FC<ChatInputProps> = ({
+  onSendMessage,
+  isLoading,
+  responseLang,
+  onResponseLangChange,
+}) => {
   const [input, setInput] = useState('');
-  const [responseLang, setResponseLang] = useState<'auto' | 'bn' | 'en'>('auto');
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -25,6 +31,9 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, isLoading }
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) {
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSubmit(e);
@@ -64,7 +73,8 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, isLoading }
             </div>
             <button
               type="button"
-              onClick={() => setResponseLang('auto')}
+              onClick={() => onResponseLangChange('auto')}
+              aria-pressed={responseLang === 'auto'}
               className={`px-2 py-0.5 rounded text-[11px] font-medium transition-all cursor-pointer ${
                 responseLang === 'auto'
                   ? 'bg-white text-teal-900 shadow-2xs border border-stone-200 font-semibold'
@@ -75,7 +85,8 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, isLoading }
             </button>
             <button
               type="button"
-              onClick={() => setResponseLang('bn')}
+              onClick={() => onResponseLangChange('bn')}
+              aria-pressed={responseLang === 'bn'}
               className={`px-2 py-0.5 rounded text-[11px] font-medium transition-all cursor-pointer ${
                 responseLang === 'bn'
                   ? 'bg-white text-teal-900 shadow-2xs border border-stone-200 font-semibold'
@@ -86,7 +97,8 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSendMessage, isLoading }
             </button>
             <button
               type="button"
-              onClick={() => setResponseLang('en')}
+              onClick={() => onResponseLangChange('en')}
+              aria-pressed={responseLang === 'en'}
               className={`px-2 py-0.5 rounded text-[11px] font-medium transition-all cursor-pointer ${
                 responseLang === 'en'
                   ? 'bg-white text-teal-900 shadow-2xs border border-stone-200 font-semibold'

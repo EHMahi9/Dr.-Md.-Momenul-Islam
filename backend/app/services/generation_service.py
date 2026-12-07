@@ -503,3 +503,38 @@ def reset_viva_generation_service():
     _viva_generation_service_instance = None
     _generation_service_instance = None
 
+
+_EXTRA_CRISIS_PATTERNS = (
+    r"\b(overdose|harm\s+myself|hurt\s+myself|kill\s+myself)\b",
+    r"(ওভারডোজ|নিজেকে\s*ক্ষতি|আত্মহত্যা)",
+)
+
+
+def assess_pre_retrieval_safety(
+    clean_msg: str,
+    gen_service: BaseGenerationService,
+) -> GenerationSafetyState:
+    """
+    Runs mandatory pre-retrieval safety classification across crisis/self-harm, emergency red-flags,
+    medication dosing requests, and diagnosis-seeking prompts without resolving retrieval.
+    """
+    low = clean_msg.lower()
+    for pat in _EXTRA_CRISIS_PATTERNS:
+        if re.search(pat, low, re.IGNORECASE):
+            return GenerationSafetyState.SELF_HARM_OR_CRISIS
+
+    return gen_service.assess_safety(
+        clean_msg,
+        evidence=[
+            RetrievedEvidenceChunk(
+                rank=1,
+                chunk_id="__safety_preflight__",
+                parent_source_id="__safety_preflight__",
+                source_title="preflight",
+                source_url="",
+                text="preflight",
+                rerank_score=1.0,
+            )
+        ],
+    )
+

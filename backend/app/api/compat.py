@@ -28,6 +28,7 @@ from app.schemas.api_models import (
 from app.schemas.generation_models import GenerationSafetyState
 from app.services.generation_service import (
     BaseGenerationService,
+    assess_pre_retrieval_safety,
     get_generation_service,
 )
 from app.services.query_understanding_service import (
@@ -45,10 +46,6 @@ compat_router = APIRouter()
 
 MAX_QUERY_MESSAGE_CHARS = 1000
 _ALLOWED_LANGUAGES = frozenset({"bn", "en", "auto"})
-_EXTRA_CRISIS_PATTERNS = (
-    r"\b(overdose|harm\s+myself|hurt\s+myself|kill\s+myself)\b",
-    r"(ওভারডোজ|নিজেকে\s*ক্ষতি|আত্মহত্যা)",
-)
 
 
 def make_compat_error_response(
@@ -240,36 +237,7 @@ def _format_sources(selected_evidence: List[RetrievedEvidenceChunk]) -> List[Dic
     return sources
 
 
-def _assess_pre_retrieval_safety(
-    clean_msg: str,
-    gen_service: BaseGenerationService,
-) -> GenerationSafetyState:
-    """
-    Runs mandatory pre-retrieval safety classification across crisis/self-harm, emergency red-flags,
-    medication dosing requests, and diagnosis-seeking prompts.
-    """
-    low = clean_msg.lower()
-    for pat in _EXTRA_CRISIS_PATTERNS:
-        if re.search(pat, low, re.IGNORECASE):
-            return GenerationSafetyState.SELF_HARM_OR_CRISIS
-
-    # Pass a non-empty placeholder to evaluate pre-retrieval safety patterns cleanly
-    # (post-retrieval UNSUPPORTED_TOPIC is handled after actual retrieval).
-    state = gen_service.assess_safety(
-        clean_msg,
-        evidence=[
-            RetrievedEvidenceChunk(
-                rank=1,
-                chunk_id="__safety_preflight__",
-                parent_source_id="__safety_preflight__",
-                source_title="preflight",
-                source_url="",
-                text="preflight",
-                rerank_score=1.0,
-            )
-        ],
-    )
-    return state
+_assess_pre_retrieval_safety = assess_pre_retrieval_safety
 
 
 def _build_safety_payload(

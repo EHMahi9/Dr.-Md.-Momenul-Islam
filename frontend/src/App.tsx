@@ -6,31 +6,45 @@ import { Message, HealthResponse, ConversationContextState } from './types';
 import { fetchHealth, sendChatMessage } from './services/api';
 import { ShieldCheck, MessageSquare, AlertTriangle, RefreshCw, Loader2, RotateCcw, Globe, BookOpen } from 'lucide-react';
 
+interface UiErrorState {
+  title: string;
+  detail: string;
+  retryKind: 'health' | 'chat';
+  failedQuery?: { text: string; lang: 'auto' | 'bn' | 'en' };
+}
+
 export const App: React.FC = () => {
   const [messages, setMessages] = useState<Message[]>([]);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [responseLang, setResponseLang] = useState<'auto' | 'bn' | 'en'>('auto');
   const [currentContextState, setCurrentContextState] = useState<ConversationContextState | null>(null);
-  const [error, setError] = useState<{ title: string; detail: string } | null>(null);
+  const [error, setError] = useState<UiErrorState | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const conversationEpochRef = useRef<number>(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   const checkHealth = () => {
     fetchHealth()
       .then((data) => {
         setHealth(data);
-        setError(null);
+        setError((prev) => (prev?.retryKind === 'health' ? null : prev));
       })
       .catch((err) => {
         console.warn('Backend health check failed:', err);
         setError({
           title: 'Retrieval Service Connecting',
           detail: 'The clinical knowledge base service is initializing. If this persists, please ensure the backend is active.',
+          retryKind: 'health',
         });
       });
   };
 
   useEffect(() => {
     checkHealth();
+    return () => {
+      activeAbortRef.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
@@ -38,23 +52,37 @@ export const App: React.FC = () => {
   }, [messages, isLoading]);
 
   const handleResetConversation = () => {
+    conversationEpochRef.current += 1;
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
     setMessages([]);
     setCurrentContextState(null);
     setError(null);
+    setIsLoading(false);
   };
 
-  const handleSendMessage = async (text: string, preferredLang: string = 'auto') => {
+  const handleSendMessage = async (
+    text: string,
+    preferredLang: string = responseLang,
+    appendUserMessage: boolean = true
+  ) => {
+    const reqEpoch = conversationEpochRef.current;
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+
     setError(null);
     const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-    const userMsg: Message = {
-      id: `user-${Date.now()}`,
-      sender: 'user',
-      text,
-      timestamp: now,
-    };
-
-    setMessages((prev) => [...prev, userMsg]);
+    if (appendUserMessage) {
+      const userMsg: Message = {
+        id: `user-${Date.now()}`,
+        sender: 'user',
+        text,
+        timestamp: now,
+      };
+      setMessages((prev) => [...prev, userMsg]);
+    }
     setIsLoading(true);
 
     try {
@@ -62,8 +90,13 @@ export const App: React.FC = () => {
         text,
         preferredLang,
         currentContextState,
-        currentContextState?.session_id
+        currentContextState?.session_id,
+        controller.signal
       );
+
+      if (reqEpoch !== conversationEpochRef.current || controller.signal.aborted) {
+        return;
+      }
 
       setCurrentContextState(response.context_state || null);
 
@@ -87,14 +120,38 @@ export const App: React.FC = () => {
 
       setMessages((prev) => [...prev, assistantMsg]);
     } catch (err: any) {
+      if (reqEpoch !== conversationEpochRef.current || controller.signal.aborted) {
+        return;
+      }
+      const typedLang: 'auto' | 'bn' | 'en' =
+        preferredLang === 'bn' || preferredLang === 'en' ? preferredLang : 'auto';
       setError({
         title: 'Evidence Retrieval Notice',
         detail: err.message || 'Unable to retrieve evidence for this query. Please verify your connection or try again.',
+        retryKind: 'chat',
+        failedQuery: { text, lang: typedLang },
       });
     } finally {
-      setIsLoading(false);
+      if (reqEpoch === conversationEpochRef.current && activeAbortRef.current === controller) {
+        activeAbortRef.current = null;
+        setIsLoading(false);
+      }
     }
   };
+
+  const handleRetryError = () => {
+    if (!error) return;
+    if (error.retryKind === 'chat' && error.failedQuery) {
+      handleSendMessage(error.failedQuery.text, error.failedQuery.lang, false);
+    } else {
+      checkHealth();
+    }
+  };
+
+  const lastAssistantIdx = messages.reduce(
+    (lastIdx, m, idx) => (m.sender === 'assistant' ? idx : lastIdx),
+    -1
+  );
 
   return (
     <div className="flex flex-col min-h-screen bg-stone-50 text-stone-900 font-sans">
@@ -113,7 +170,7 @@ export const App: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={checkHealth}
+              onClick={handleRetryError}
               className="inline-flex items-center gap-1 bg-amber-100 hover:bg-amber-200 text-amber-900 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors flex-shrink-0 cursor-pointer"
             >
               <RefreshCw className="w-3 h-3" />
@@ -163,7 +220,7 @@ export const App: React.FC = () => {
               <div className="bg-white p-3.5 rounded-xl border border-stone-200 shadow-2xs space-y-1">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-stone-800">
                   <ShieldCheck className="w-4 h-4 text-teal-700" />
-                  <span>Zero Hallucination</span>
+                  <span>Evidence-Only Retrieval</span>
                 </div>
                 <p className="text-xs text-stone-500 leading-normal">
                   Direct passage retrieval with safety red-flag triage and transparent citations.
@@ -172,11 +229,11 @@ export const App: React.FC = () => {
             </div>
           </div>
         ) : (
-          /* Active Consultation View */
+          /* Active Evidence Session View */
           <div className="flex-1 overflow-y-auto pb-4">
             <div className="flex items-center justify-between pb-3 mb-4 border-b border-stone-200">
               <div className="flex items-center gap-2 text-xs text-stone-500 font-medium">
-                <span>Clinical Consultation</span>
+                <span>Evidence Session</span>
                 {currentContextState && currentContextState.clarification_turn_count > 0 && (
                   <span className="bg-teal-50 text-teal-800 text-[11px] font-semibold px-2.5 py-0.5 rounded-full border border-teal-200">
                     Turn {currentContextState.clarification_turn_count}/{currentContextState.max_clarification_turns}
@@ -193,11 +250,13 @@ export const App: React.FC = () => {
               </button>
             </div>
 
-            {messages.map((msg) => (
+            {messages.map((msg, idx) => (
               <ChatMessageItem
                 key={msg.id}
                 message={msg}
-                onSelectOption={(opt) => handleSendMessage(opt)}
+                isLatestAssistant={idx === lastAssistantIdx}
+                isLoading={isLoading}
+                onSelectOption={(opt) => handleSendMessage(opt, responseLang)}
               />
             ))}
 
@@ -217,7 +276,12 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      <ChatInput onSendMessage={handleSendMessage} isLoading={isLoading} />
+      <ChatInput
+        onSendMessage={handleSendMessage}
+        isLoading={isLoading}
+        responseLang={responseLang}
+        onResponseLangChange={setResponseLang}
+      />
     </div>
   );
 };

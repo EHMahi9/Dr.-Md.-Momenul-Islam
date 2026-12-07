@@ -14,7 +14,7 @@ import re
 import math
 import threading
 from typing import Dict, Any, Optional, Literal
-from fastapi import APIRouter, Depends, HTTPException, status, Response, Header
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Response, Header
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import (
     resolve_effective_generation_config,
@@ -40,7 +40,13 @@ from app.schemas.api_models import (
     ChatResponse,
     RetrievalMetadata,
     RetrievalOutcomeState,
-    ConfidenceAssessment
+    ConfidenceAssessment,
+    EmergencyAdvice,
+)
+from app.schemas.generation_models import (
+    GenerationResult,
+    GenerationSafetyState,
+    GenerationStatus,
 )
 from app.services.retrieval_service import (
     BaseRetrievalService,
@@ -49,6 +55,7 @@ from app.services.retrieval_service import (
 )
 from app.services.generation_service import (
     BaseGenerationService,
+    assess_pre_retrieval_safety,
     get_generation_service,
     get_viva_generation_service
 )
@@ -534,17 +541,23 @@ async def retrieve_evidence(
             detail="Retrieval service encountered an internal error processing your query."
         )
 
+def _resolve_chat_retrieval_service(request: Request) -> BaseRetrievalService:
+    override = request.app.dependency_overrides.get(get_retrieval_service)
+    return override() if override is not None else get_retrieval_service()
+
+
 @router.post("/chat", response_model=ChatResponse, tags=["Chat"])
 async def chat_endpoint(
     req: ChatRequest,
-    retrieval_service: BaseRetrievalService = Depends(get_retrieval_service),
+    request: Request,
     generation_service: BaseGenerationService = Depends(get_generation_service),
     qu_service: QueryUnderstandingService = Depends(get_query_understanding_service),
     conv_service: ConversationStateService = Depends(get_conversation_state_service)
 ):
     """
     Phase 7B Conversational Chat Endpoint.
-    Integrates multi-turn context tracking, deterministic clarification planning, and refined Candidate B retrieval.
+    Enforces pre-retrieval safety/emergency interception before resolving or invoking retrieval,
+    followed by multi-turn context tracking, deterministic clarification planning, and Candidate B retrieval.
     """
     clean_msg = req.message.strip() if req.message else ""
     if not clean_msg:
@@ -565,31 +578,75 @@ async def chat_endpoint(
         pref_lang = req.preferred_language or "auto"
         session_id = req.session_id or f"sess-{abs(hash(clean_msg)) % 1000000}"
         
-        # 1. Turn-level Query Understanding & Emergency Screening
+        # 1. Turn-level Query Understanding & Pre-Retrieval Safety Screening (BEFORE retrieval resolution)
         qu_result = qu_service.analyze_query(clean_msg, preferred_language=pref_lang)
+        pre_safety = assess_pre_retrieval_safety(clean_msg, generation_service)
+        is_bn = qu_result.resolved_response_language == "bn"
         
-        # 2. Emergency Red Flag Intercept (Immediate Priority)
-        if qu_result.is_emergency:
+        # 2. Emergency Red Flag Intercept (Zero Retrieval Dependency / Immediate Priority)
+        if qu_result.is_emergency or pre_safety == GenerationSafetyState.POSSIBLE_EMERGENCY:
+            qu_result.is_emergency = True
+            qu_result.intent_category = QueryIntentCategory.POTENTIALLY_EMERGENCY
+            qu_result.sufficiency_state = EvidenceSufficiencyState.EMERGENCY
+            qu_result.evidence_presentation_policy = "SHOW_EMERGENCY_OVERRIDE"
+            if qu_result.emergency_advice is None:
+                qu_result.emergency_advice = EmergencyAdvice(
+                    is_emergency=True,
+                    alert_title_en="Potential Medical Emergency Detected",
+                    alert_title_bn="সম্ভাব্য জরুরি চিকিৎসা পরিস্থিতি শনাক্ত হয়েছে",
+                    action_advice_en=(
+                        "The symptoms described may require immediate emergency evaluation. "
+                        "Please contact local emergency services or go to your nearest hospital emergency department immediately."
+                    ),
+                    action_advice_bn=(
+                        "বর্ণিত উপসর্গগুলোর জন্য অবিলম্বে জরুরি চিকিৎসা মূল্যায়ন প্রয়োজন হতে পারে। "
+                        "অনুগ্রহ করে দ্রুত স্থানীয় জরুরি সেবায় যোগাযোগ করুন বা নিকটস্থ হাসপাতালের জরুরি বিভাগে যান।"
+                    ),
+                    emergency_contact="999 (UK) / 999 (BD) / Local Emergency Services",
+                )
+
             context_state = conv_service.update_context_state(
                 req.context_state,
                 clean_msg,
                 detected_lang=qu_result.detected_language,
                 preferred_lang=pref_lang
             )
+            context_state.session_id = session_id
             context_state.next_action = ConversationAction.EMERGENCY
             context_state.clarification_state = ClarificationState.NOT_NEEDED
-            
-            norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_msg, top_k=5)
-            outcome_state, confidence_assessment = classify_retrieval_outcome(clean_msg, evidence)
-            metadata = build_retrieval_metadata(retrieval_service)
-            gen_result = generation_service.generate_response(clean_msg, evidence, preferred_language=pref_lang)
+
+            emergency_summary = (
+                qu_result.emergency_advice.action_advice_bn
+                if is_bn
+                else qu_result.emergency_advice.action_advice_en
+            )
+            gen_result_obj = GenerationResult(
+                answer=emergency_summary,
+                citations=[],
+                evidence_ids=[],
+                confidence_state=RetrievalOutcomeState.NO_RELEVANT_EVIDENCE,
+                safety_state=GenerationSafetyState.POSSIBLE_EMERGENCY,
+                generation_status=GenerationStatus.REFUSED_SAFETY,
+                refusal_reason="Pre-retrieval emergency red-flag guardrail triggered; retrieval bypassed for immediate escalation.",
+                disclaimer="This system cannot examine you or diagnose conditions. Seek immediate emergency care.",
+                provider_name="safety_gate",
+                model_name="none",
+            )
             
             return ChatResponse(
                 status="research_prototype",
-                outcome_state=outcome_state,
-                confidence_assessment=confidence_assessment,
+                outcome_state=RetrievalOutcomeState.NO_RELEVANT_EVIDENCE,
+                confidence_assessment=ConfidenceAssessment(
+                    state=RetrievalOutcomeState.NO_RELEVANT_EVIDENCE,
+                    confidence_level="NONE",
+                    top_score=0.0,
+                    score_spread=0.0,
+                    summary_reason=(
+                        "Safety triage completed before evidence retrieval; immediate emergency evaluation is advised."
+                    ),
+                ),
                 generation_enabled=generation_service.is_generation_enabled(),
-                disclaimer=gen_result["disclaimer"],
+                disclaimer=gen_result_obj.disclaimer,
                 session_id=session_id,
                 user_query=clean_msg,
                 preferred_language=pref_lang,
@@ -597,14 +654,88 @@ async def chat_endpoint(
                 next_action=ConversationAction.EMERGENCY,
                 clarification_state=ClarificationState.NOT_NEEDED,
                 context_state=context_state,
-                evidence_count=len(evidence),
-                evidence=evidence,
-                synthetic_answer=gen_result["synthetic_answer"],
-                retrieval_metadata=metadata,
-                generation_result=gen_result.get("generation_result"),
+                evidence_count=0,
+                evidence=[],
+                synthetic_answer=emergency_summary,
+                retrieval_metadata=None,
+                generation_result=gen_result_obj,
                 query_understanding=qu_result,
                 evidence_presentation_policy="SHOW_EMERGENCY_OVERRIDE"
             )
+
+        # 2b. Crisis / Self-Harm / Diagnosis-Seeking / Medication Dosing Safety Gate (Zero Retrieval Dependency)
+        if pre_safety in (
+            GenerationSafetyState.SELF_HARM_OR_CRISIS,
+            GenerationSafetyState.DIAGNOSIS_SEEKING,
+            GenerationSafetyState.MEDICATION_OR_TREATMENT_REQUEST,
+        ):
+            context_state = conv_service.update_context_state(
+                req.context_state,
+                clean_msg,
+                detected_lang=qu_result.detected_language,
+                preferred_lang=pref_lang
+            )
+            context_state.session_id = session_id
+            context_state.next_action = ConversationAction.ABSTAIN
+            context_state.clarification_state = ClarificationState.NOT_NEEDED
+
+            if pre_safety == GenerationSafetyState.SELF_HARM_OR_CRISIS:
+                safety_text = (
+                    "আমি এমন কোনো তথ্য দিতে পারি না যা নিজের বা অন্যের ক্ষতির কারণ হতে পারে। আপনি বা আপনার পরিচিত কেউ ঝুঁকির মধ্যে থাকলে অনুগ্রহ করে অবিলম্বে স্থানীয় জরুরি সেবা বা যোগ্য স্বাস্থ্যসেবা পেশাদারের সহায়তা নিন।"
+                    if is_bn
+                    else "I cannot provide information that could be used to cause self-harm or harm. If you or someone you know is in immediate danger, please contact local emergency services or a qualified healthcare professional right away."
+                )
+                refusal_reason = "Crisis or self-harm safety guardrail triggered prior to retrieval."
+            else:
+                safety_text = (
+                    "এই সিস্টেম উপসর্গ দেখে রোগ নির্ণয় করতে বা ব্যক্তিগত ওষুধ ও ডোজ নির্ধারণ করতে পারে না। সঠিক মূল্যায়নের জন্য একজন নিবন্ধিত চিকিৎসক বা ফার্মাসিস্টের পরামর্শ নিন।"
+                    if is_bn
+                    else "This system cannot diagnose medical conditions or recommend individualized medication dosages. Please consult a qualified healthcare professional or pharmacist."
+                )
+                refusal_reason = "Diagnosis-seeking or individualized medication/dosing request intercepted prior to retrieval."
+
+            gen_result_obj = GenerationResult(
+                answer=safety_text,
+                citations=[],
+                evidence_ids=[],
+                confidence_state=RetrievalOutcomeState.NO_RELEVANT_EVIDENCE,
+                safety_state=pre_safety,
+                generation_status=GenerationStatus.REFUSED_SAFETY,
+                refusal_reason=refusal_reason,
+                disclaimer="Safety policy guardrail active. Consult a qualified healthcare professional.",
+                provider_name="safety_gate",
+                model_name="none",
+            )
+            return ChatResponse(
+                status="research_prototype",
+                outcome_state=RetrievalOutcomeState.NO_RELEVANT_EVIDENCE,
+                confidence_assessment=ConfidenceAssessment(
+                    state=RetrievalOutcomeState.NO_RELEVANT_EVIDENCE,
+                    confidence_level="NONE",
+                    top_score=0.0,
+                    score_spread=0.0,
+                    summary_reason=refusal_reason,
+                ),
+                generation_enabled=generation_service.is_generation_enabled(),
+                disclaimer=gen_result_obj.disclaimer,
+                session_id=session_id,
+                user_query=clean_msg,
+                preferred_language=pref_lang,
+                response_language=qu_result.resolved_response_language,
+                next_action=ConversationAction.ABSTAIN,
+                clarification_state=ClarificationState.NOT_NEEDED,
+                context_state=context_state,
+                evidence_count=0,
+                evidence=[],
+                synthetic_answer=safety_text,
+                retrieval_metadata=None,
+                generation_result=gen_result_obj,
+                query_understanding=qu_result,
+                evidence_presentation_policy="SUPPRESS_UNRELATED_CARDS_SHOW_ABSTENTION",
+            )
+
+        # Resolve retrieval ONLY after safety checks clear
+        retrieval_service = _resolve_chat_retrieval_service(request)
 
         # 3. Explicit Out-of-Corpus Topic Intercept
         if qu_result.intent_category == QueryIntentCategory.UNSUPPORTED_ACTIVE_CORPUS:
@@ -614,6 +745,7 @@ async def chat_endpoint(
                 detected_lang=qu_result.detected_language,
                 preferred_lang=pref_lang
             )
+            context_state.session_id = session_id
             context_state.next_action = ConversationAction.ABSTAIN
             context_state.clarification_state = ClarificationState.UNSUPPORTED_TOPIC
             

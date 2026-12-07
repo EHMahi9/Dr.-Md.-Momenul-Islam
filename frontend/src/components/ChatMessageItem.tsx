@@ -22,9 +22,16 @@ import { CitationLink } from './CitationLink';
 interface ChatMessageItemProps {
   message: Message;
   onSelectOption?: (text: string) => void;
+  isLatestAssistant?: boolean;
+  isLoading?: boolean;
 }
 
-export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({ message, onSelectOption }) => {
+export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
+  message,
+  onSelectOption,
+  isLatestAssistant = true,
+  isLoading = false,
+}) => {
   const isUser = message.sender === 'user';
   const policy = message.evidencePresentationPolicy || 'SHOW_GROUNDING_CARDS';
   const isAbstention =
@@ -56,6 +63,10 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({ message, onSel
   const genResult = message.generationResult;
   const genStatus = genResult?.generation_status || (message.generationEnabled ? 'COMPLETED' : 'DISABLED');
   const qu = message.queryUnderstanding;
+  const isEmergency = Boolean(
+    qu?.is_emergency || message.nextAction === 'EMERGENCY' || policy === 'SHOW_EMERGENCY_OVERRIDE'
+  );
+  const isSafetyRefusal = !isEmergency && genStatus === 'REFUSED_SAFETY';
 
   const renderOutcomeBadge = (state: RetrievalOutcomeState) => {
     switch (state) {
@@ -216,111 +227,138 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({ message, onSel
       </div>
 
       <div className="flex-1 max-w-full sm:max-w-[90%] space-y-3.5">
-        {/* Urgent Emergency Alert Banner */}
-        {qu?.is_emergency && qu.emergency_advice && (
-          <div className="bg-red-600 text-white p-4 sm:p-5 rounded-2xl shadow-md space-y-2 border border-red-700 animate-pulse">
+        {/* Urgent Emergency Alert Banner (Takes Priority Over Routine Retrieval UI) */}
+        {isEmergency && (
+          <div
+            role="alert"
+            className="bg-red-600 text-white p-4 sm:p-5 rounded-2xl shadow-md space-y-2 border border-red-700"
+          >
             <div className="flex items-center gap-2 font-bold text-sm sm:text-base">
               <ShieldAlert className="w-5 h-5 text-white flex-shrink-0" />
-              <span>{qu.emergency_advice.alert_title_bn} / {qu.emergency_advice.alert_title_en}</span>
+              <span>
+                {qu?.emergency_advice
+                  ? `${qu.emergency_advice.alert_title_bn} / ${qu.emergency_advice.alert_title_en}`
+                  : 'Potential Medical Emergency Detected'}
+              </span>
             </div>
             <p className="text-xs sm:text-sm leading-relaxed text-red-50">
-              {qu.emergency_advice.action_advice_bn}
+              {qu?.emergency_advice?.action_advice_bn || message.text}
             </p>
-            <p className="text-xs leading-relaxed text-red-100 italic">
-              {qu.emergency_advice.action_advice_en}
-            </p>
+            {qu?.emergency_advice?.action_advice_en && (
+              <p className="text-xs leading-relaxed text-red-100 italic">
+                {qu.emergency_advice.action_advice_en}
+              </p>
+            )}
             <div className="pt-2 border-t border-red-500/60 flex items-center justify-between text-xs font-semibold">
               <span>জরুরি সেবা / Emergency Helpline:</span>
               <span className="bg-white text-red-700 px-2 py-0.5 rounded font-mono font-bold">
-                {qu.emergency_advice.emergency_contact}
+                {qu?.emergency_advice?.emergency_contact || '999 (UK) / 999 (BD) / Local Emergency Services'}
               </span>
             </div>
           </div>
         )}
 
-        {/* Primary Response Container */}
-        <div className="bg-white border border-stone-200 rounded-2xl rounded-tl-xs p-4 sm:p-5 shadow-xs space-y-3.5">
-          {/* Header row: Status badges & timestamp */}
-          <div className="flex items-center justify-between pb-3 border-b border-stone-100 flex-wrap gap-2">
-            <div className="flex items-center gap-2 flex-wrap">
-              {renderOutcomeBadge(outcome)}
-              {renderActionBadge()}
+        {/* Primary Response Container (Suppressed for standalone Emergency Override so urgent guidance leads) */}
+        {!isEmergency && (
+          <div
+            role={isSafetyRefusal ? 'alert' : undefined}
+            className="bg-white border border-stone-200 rounded-2xl rounded-tl-xs p-4 sm:p-5 shadow-xs space-y-3.5"
+          >
+            {/* Header row: Status badges & timestamp */}
+            <div className="flex items-center justify-between pb-3 border-b border-stone-100 flex-wrap gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                {!isSafetyRefusal && renderOutcomeBadge(outcome)}
+                {renderActionBadge()}
+              </div>
+              <span className="text-xs text-stone-400">{message.timestamp}</span>
             </div>
-            <span className="text-xs text-stone-400">{message.timestamp}</span>
-          </div>
 
-          {/* Stated Context Summary */}
-          {message.contextState &&
-            (message.contextState.specific_location ||
-              message.contextState.precipitating_event ||
-              message.contextState.duration) && (
-              <div className="flex items-center gap-1.5 flex-wrap text-xs text-stone-600 bg-stone-50 p-2.5 rounded-xl border border-stone-100">
-                <span className="font-semibold text-stone-500 text-[11px] uppercase tracking-wider">Context:</span>
-                {message.contextState.body_location && message.contextState.body_location !== 'body' && (
-                  <span className="bg-white border border-stone-200 px-2 py-0.5 rounded-md text-stone-700 font-medium">
-                    {message.contextState.body_location}
-                  </span>
-                )}
-                {message.contextState.specific_location && (
-                  <span className="bg-white border border-stone-200 px-2 py-0.5 rounded-md text-stone-700 font-medium">
-                    {message.contextState.specific_location}
-                  </span>
-                )}
-                {message.contextState.precipitating_event && (
-                  <span className="bg-white border border-stone-200 px-2 py-0.5 rounded-md text-stone-700 font-medium">
-                    {message.contextState.precipitating_event}
-                  </span>
-                )}
-                {message.contextState.duration && (
-                  <span className="bg-white border border-stone-200 px-2 py-0.5 rounded-md text-stone-700 font-medium">
-                    {message.contextState.duration}
-                  </span>
+            {/* Stated Context Summary */}
+            {message.contextState &&
+              (message.contextState.specific_location ||
+                message.contextState.precipitating_event ||
+                message.contextState.duration) && (
+                <div className="flex items-center gap-1.5 flex-wrap text-xs text-stone-600 bg-stone-50 p-2.5 rounded-xl border border-stone-100">
+                  <span className="font-semibold text-stone-500 text-[11px] uppercase tracking-wider">Context:</span>
+                  {message.contextState.body_location && message.contextState.body_location !== 'body' && (
+                    <span className="bg-white border border-stone-200 px-2 py-0.5 rounded-md text-stone-700 font-medium">
+                      {message.contextState.body_location}
+                    </span>
+                  )}
+                  {message.contextState.specific_location && (
+                    <span className="bg-white border border-stone-200 px-2 py-0.5 rounded-md text-stone-700 font-medium">
+                      {message.contextState.specific_location}
+                    </span>
+                  )}
+                  {message.contextState.precipitating_event && (
+                    <span className="bg-white border border-stone-200 px-2 py-0.5 rounded-md text-stone-700 font-medium">
+                      {message.contextState.precipitating_event}
+                    </span>
+                  )}
+                  {message.contextState.duration && (
+                    <span className="bg-white border border-stone-200 px-2 py-0.5 rounded-md text-stone-700 font-medium">
+                      {message.contextState.duration}
+                    </span>
+                  )}
+                </div>
+              )}
+
+            {/* Retrieval Assessment Explanation */}
+            {assessment && !isSafetyRefusal && (
+              <p className="text-xs sm:text-sm text-stone-700 leading-relaxed font-sans bg-stone-50/70 p-3 rounded-xl border border-stone-100">
+                <strong className="text-stone-900 font-semibold">Retrieval Assessment:</strong> {assessment.summary_reason}
+              </p>
+            )}
+
+            {/* Symptom Clarification Card for Underspecified Queries (Interactive only on active latest turn) */}
+            {qu?.clarification_question && (
+              <div className="bg-teal-50/70 border border-teal-200 rounded-xl p-4 text-xs text-teal-950 space-y-2.5">
+                <div className="flex items-center gap-1.5 font-semibold text-xs text-teal-900">
+                  <HelpCircle className="w-4 h-4 text-teal-700" />
+                  <span>লক্ষণ স্পষ্টীকরণ &bull; Symptom Clarification</span>
+                </div>
+                <p className="text-xs sm:text-sm leading-relaxed text-teal-950 font-medium">
+                  {qu.clarification_question.question_text_bn}
+                </p>
+                <p className="text-xs text-teal-800/80 italic">
+                  {qu.clarification_question.question_text_en}
+                </p>
+
+                {qu.clarification_question.options.length > 0 && isLatestAssistant && (
+                  <div className="pt-2 flex items-center gap-2 flex-wrap">
+                    <span className="text-[11px] text-teal-800 font-medium">Select an option:</span>
+                    {qu.clarification_question.options.map((opt, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        disabled={isLoading}
+                        onClick={() => onSelectOption && onSelectOption(opt)}
+                        className="bg-white hover:bg-teal-100 disabled:opacity-50 text-teal-900 border border-teal-300 px-3 py-1 rounded-full text-xs font-medium shadow-2xs transition-colors cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        {opt}
+                      </button>
+                    ))}
+                  </div>
                 )}
               </div>
             )}
 
-          {/* Clinical Assessment Explanation */}
-          {assessment && (
-            <p className="text-xs sm:text-sm text-stone-700 leading-relaxed font-sans bg-stone-50/70 p-3 rounded-xl border border-stone-100">
-              <strong className="text-stone-900 font-semibold">Clinical Assessment:</strong> {assessment.summary_reason}
-            </p>
-          )}
-
-          {/* Symptom Clarification Card for Underspecified Queries */}
-          {qu?.clarification_question && (
-            <div className="bg-teal-50/70 border border-teal-200 rounded-xl p-4 text-xs text-teal-950 space-y-2.5">
-              <div className="flex items-center gap-1.5 font-semibold text-xs text-teal-900">
-                <HelpCircle className="w-4 h-4 text-teal-700" />
-                <span>লক্ষণ স্পষ্টীকরণ &bull; Symptom Clarification</span>
-              </div>
-              <p className="text-xs sm:text-sm leading-relaxed text-teal-950 font-medium">
-                {qu.clarification_question.question_text_bn}
-              </p>
-              <p className="text-xs text-teal-800/80 italic">
-                {qu.clarification_question.question_text_en}
-              </p>
-
-              {qu.clarification_question.options.length > 0 && (
-                <div className="pt-2 flex items-center gap-2 flex-wrap">
-                  <span className="text-[11px] text-teal-800 font-medium">Select an option:</span>
-                  {qu.clarification_question.options.map((opt, idx) => (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => onSelectOption && onSelectOption(opt)}
-                      className="bg-white hover:bg-teal-100 text-teal-900 border border-teal-300 px-3 py-1 rounded-full text-xs font-medium shadow-2xs transition-colors cursor-pointer"
-                    >
-                      {opt}
-                    </button>
-                  ))}
+            {/* Grounded Generation / Safety Content */}
+            {isSafetyRefusal ? (
+              <div className="bg-rose-50/80 border border-rose-200 rounded-xl p-4 text-xs text-rose-900 leading-relaxed space-y-1.5">
+                <div className="flex items-center gap-1.5 font-semibold text-xs text-rose-800">
+                  <ShieldAlert className="w-4 h-4 text-rose-600" />
+                  <span>Safety Guardrail Triggered</span>
                 </div>
-              )}
-            </div>
-          )}
-
-          {/* Grounded Generation Content */}
-          {renderGenerationContent()}
-        </div>
+                <p className="text-xs sm:text-sm text-rose-900 leading-relaxed">
+                  {genResult?.answer || message.text}
+                </p>
+              </div>
+            ) : (
+              renderGenerationContent()
+            )}
+          </div>
+        )}
 
         {/* Evidence Section */}
         {evidence.length > 0 && (
