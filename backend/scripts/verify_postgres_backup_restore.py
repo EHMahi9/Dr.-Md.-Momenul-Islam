@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import configparser
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -39,10 +40,44 @@ DISPOSABLE_PREFIX = "disposable_"
 DISPOSABLE_MARKER_PREFIX = "DISPOSABLE_BACKUP_RESTORE_TEST:"
 SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,63}$")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+FORBIDDEN_ROUTING_KEYS = frozenset(
+    {
+        "hostaddr",
+        "target_session_attrs",
+        "service",
+        "servicefile",
+        "channel_binding",
+        "sslnegotiation",
+        "krbsrvname",
+        "gsslib",
+        "require_auth",
+        "load_balance_hosts",
+    }
+)
 
 
 class VerificationError(RuntimeError):
     """Safe operator-facing failure; never includes DSNs or credentials."""
+
+
+@dataclass(frozen=True)
+class FrozenEndpoint:
+    """Single immutable TCP PostgreSQL endpoint shared across libpq and SQLAlchemy."""
+
+    service_label: str
+    host: str
+    port: int
+    dbname: str
+    user: str
+    ca_cert: Path
+    password: str | None = None
+
+
+def _escape_conninfo_value(value: str) -> str:
+    if any(ch in value for ch in ("\n", "\r", "\0")):
+        raise VerificationError("PostgreSQL connection setting contains illegal control characters")
+    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
 
 
 def _sha256(path: Path) -> str:
@@ -53,7 +88,12 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _service_config(service_file: Path, service_name: str, *, ca_cert: Path | None = None) -> dict[str, str]:
+def _service_config(
+    service_file: Path,
+    service_name: str,
+    *,
+    ca_cert: Path | None = None,
+) -> FrozenEndpoint:
     if not SERVICE_NAME_RE.fullmatch(service_name):
         raise VerificationError("Service names may contain only letters, digits, dot, underscore, and hyphen")
     parser = configparser.ConfigParser(interpolation=None)
@@ -64,18 +104,45 @@ def _service_config(service_file: Path, service_name: str, *, ca_cert: Path | No
     if not loaded or not parser.has_section(service_name):
         raise VerificationError(f"Service '{service_name}' is not defined in the supplied service file")
     section = parser[service_name]
+    lowered_keys = {k.strip().lower(): v for k, v in section.items()}
+    for forbidden in sorted(FORBIDDEN_ROUTING_KEYS):
+        if forbidden in lowered_keys:
+            raise VerificationError(
+                f"Service '{service_name}' must not configure routing or auth override '{forbidden}'"
+            )
     for key in ("host", "dbname", "user"):
-        if not section.get(key, "").strip():
+        if not lowered_keys.get(key, "").strip():
             raise VerificationError(f"Service '{service_name}' is missing required field '{key}'")
-    if "channel_binding" in section:
-        raise VerificationError(f"Service '{service_name}' must not configure unsupported channel_binding")
-    sslmode = section.get("sslmode", "").strip().lower()
+
+    host = lowered_keys["host"].strip()
+    if "," in host or host.startswith("/") or any(ch.isspace() for ch in host):
+        raise VerificationError(
+            f"Service '{service_name}' host must be a single TCP hostname or IP address"
+        )
+    port_raw = lowered_keys.get("port", "5432").strip()
+    if "," in port_raw:
+        raise VerificationError(f"Service '{service_name}' port must specify a single TCP port")
+    try:
+        port = int(port_raw)
+    except ValueError as exc:
+        raise VerificationError(f"Service '{service_name}' port is not a valid integer") from exc
+    if not 1 <= port <= 65535:
+        raise VerificationError(f"Service '{service_name}' port must be between 1 and 65535")
+
+    dbname = lowered_keys["dbname"].strip()
+    user = lowered_keys["user"].strip()
+    sslmode = lowered_keys.get("sslmode", "").strip().lower()
     if sslmode != "verify-full":
         raise VerificationError(
             f"Service '{service_name}' must explicitly specify sslmode=verify-full (service-file precedence prevents downgrade)"
         )
+    gssencmode = lowered_keys.get("gssencmode", "disable").strip().lower()
+    if gssencmode != "disable":
+        raise VerificationError(
+            f"Service '{service_name}' must not enable GSS encryption (set gssencmode=disable or omit)"
+        )
+    raw_root_cert = lowered_keys.get("sslrootcert", "").strip()
     if ca_cert is not None:
-        raw_root_cert = section.get("sslrootcert", "").strip()
         if not raw_root_cert:
             raise VerificationError(
                 f"Service '{service_name}' must explicitly specify sslrootcert matching --ca-cert"
@@ -89,17 +156,36 @@ def _service_config(service_file: Path, service_name: str, *, ca_cert: Path | No
             raise VerificationError(
                 f"Service '{service_name}' sslrootcert does not match --ca-cert"
             )
-    return {key: value for key, value in section.items()}
+        resolved_ca = resolved_arg_ca
+    else:
+        if not raw_root_cert:
+            raise VerificationError(f"Service '{service_name}' is missing required field 'sslrootcert'")
+        resolved_ca = Path(raw_root_cert).expanduser().resolve()
+
+    return FrozenEndpoint(
+        service_label=service_name,
+        host=host,
+        port=port,
+        dbname=dbname,
+        user=user,
+        ca_cert=resolved_ca,
+        password=lowered_keys.get("password"),
+    )
 
 
-def _libpq_conninfo(service_name: str, ca_cert: Path | None = None) -> str:
-    if ca_cert is None:
-        return f"service={service_name}"
-    ca_str = str(ca_cert.expanduser().resolve())
-    if "\n" in ca_str or "\r" in ca_str or "\0" in ca_str:
-        raise VerificationError("Invalid CA certificate path characters")
-    escaped = ca_str.replace("\\", "\\\\").replace("'", "\\'")
-    return f"service={service_name} sslmode=verify-full sslrootcert='{escaped}'"
+def _libpq_conninfo(endpoint: FrozenEndpoint) -> str:
+    ca_str = str(endpoint.ca_cert.expanduser().resolve())
+    parts = [
+        f"host={_escape_conninfo_value(endpoint.host)}",
+        f"port={endpoint.port}",
+        f"dbname={_escape_conninfo_value(endpoint.dbname)}",
+        f"user={_escape_conninfo_value(endpoint.user)}",
+        "sslmode=verify-full",
+        f"sslrootcert={_escape_conninfo_value(ca_str)}",
+        "gssencmode=disable",
+        "connect_timeout=10",
+    ]
+    return " ".join(parts)
 
 
 def _command_path(pg_bin_dir: Path, name: str) -> str:
@@ -126,16 +212,33 @@ def _run_process(argv: list[str], env: dict[str, str], *, operation: str, log_pa
     return result.stdout.strip()
 
 
+def _endpoint_env(base_env: dict[str, str], endpoint: FrozenEndpoint) -> dict[str, str]:
+    child_env = dict(base_env)
+    child_env.pop("PGSERVICE", None)
+    child_env.pop("PGSERVICEFILE", None)
+    child_env["PGSSLMODE"] = "verify-full"
+    child_env["PGSSLROOTCERT"] = str(endpoint.ca_cert)
+    child_env["PGGSSENCMODE"] = "disable"
+    if not child_env.get("PGPASSWORD") and endpoint.password is not None:
+        child_env["PGPASSWORD"] = endpoint.password
+    return child_env
+
+
 def _psql(
     psql: str,
-    service_name: str,
+    endpoint: FrozenEndpoint | str,
     sql: str,
     env: dict[str, str],
     log_path: Path,
     *,
     ca_cert: Path | None = None,
 ) -> str:
-    conninfo = _libpq_conninfo(service_name, ca_cert)
+    if isinstance(endpoint, FrozenEndpoint):
+        conninfo = _libpq_conninfo(endpoint)
+        exec_env = _endpoint_env(env, endpoint)
+    else:
+        conninfo = f"service={endpoint}"
+        exec_env = env
     return _run_process(
         [
             psql,
@@ -148,7 +251,7 @@ def _psql(
             f"--dbname={conninfo}",
             f"--command={sql}",
         ],
-        env,
+        exec_env,
         operation="psql verification query",
         log_path=log_path,
     )
@@ -156,13 +259,16 @@ def _psql(
 
 def _database_identity(
     psql: str,
-    service_name: str,
+    endpoint: FrozenEndpoint | str,
     run_id: str,
     env: dict[str, str],
     log_dir: Path,
     *,
     ca_cert: Path | None = None,
+    log_tag: str | None = None,
 ) -> tuple[str, int]:
+    service_label = endpoint.service_label if isinstance(endpoint, FrozenEndpoint) else endpoint
+    tag = log_tag or f"identity-{service_label}"
     query = (
         "SELECT current_database(), "
         "COALESCE(shobj_description(d.oid, 'pg_database'), ''), "
@@ -179,42 +285,42 @@ def _database_identity(
         "COALESCE((SELECT ssl::text FROM pg_stat_ssl WHERE pid = pg_backend_pid()), 'f') "
         "FROM pg_database d WHERE d.datname = current_database()"
     )
-    output = _psql(psql, service_name, query, env, log_dir / f"identity-{service_name}.stderr.log", ca_cert=ca_cert)
+    output = _psql(psql, endpoint, query, env, log_dir / f"{tag}.stderr.log", ca_cert=ca_cert)
     fields = output.split("\t")
     if len(fields) != 6:
-        raise VerificationError(f"Could not positively identify database for service '{service_name}'")
+        raise VerificationError(f"Could not positively identify database for service '{service_label}'")
     database_name, comment, object_count_raw, schema_name, extra_schemas_raw, ssl_active = fields
     expected_comment = f"{DISPOSABLE_MARKER_PREFIX}{run_id}"
     if not database_name.startswith(DISPOSABLE_PREFIX) or comment != expected_comment:
         raise VerificationError(
-            f"Refusing service '{service_name}': database is not positively marked disposable for this run"
+            f"Refusing service '{service_label}': database is not positively marked disposable for this run"
         )
     if schema_name != "public":
-        raise VerificationError(f"Refusing service '{service_name}': managed application schema must be public")
+        raise VerificationError(f"Refusing service '{service_label}': managed application schema must be public")
     if ssl_active.strip().lower() not in {"t", "true", "on", "1"}:
-        raise VerificationError(f"Refusing service '{service_name}': PostgreSQL client connection is not using TLS")
+        raise VerificationError(f"Refusing service '{service_label}': PostgreSQL client connection is not using TLS")
     try:
         object_count = int(object_count_raw)
         extra_schema_count = int(extra_schemas_raw)
     except ValueError as exc:
-        raise VerificationError(f"Could not read object counts for service '{service_name}'") from exc
+        raise VerificationError(f"Could not read object counts for service '{service_label}'") from exc
     if extra_schema_count != 0:
         raise VerificationError(
-            f"Refusing service '{service_name}': unexpected non-public schemas exist outside public"
+            f"Refusing service '{service_label}': unexpected non-public schemas exist outside public"
         )
     return database_name, object_count
 
 
 def _psql_json(
     psql: str,
-    service_name: str,
+    endpoint: FrozenEndpoint | str,
     query: str,
     env: dict[str, str],
     log_path: Path,
     *,
     ca_cert: Path | None = None,
 ) -> dict[str, Any]:
-    output = _psql(psql, service_name, query, env, log_path, ca_cert=ca_cert)
+    output = _psql(psql, endpoint, query, env, log_path, ca_cert=ca_cert)
     try:
         value = json.loads(output)
     except json.JSONDecodeError as exc:
@@ -273,20 +379,16 @@ async def _verify_schema(database_url: str, ca_cert: Path) -> str:
         await engine.dispose()
 
 
-def _sqlalchemy_url(service: dict[str, str], password: str | None) -> str:
+def _sqlalchemy_url(endpoint: FrozenEndpoint, password: str | None) -> str:
     from sqlalchemy.engine import URL
 
-    try:
-        port = int(service.get("port", "5432"))
-    except ValueError as exc:
-        raise VerificationError("A libpq service port is not a valid integer") from exc
     return URL.create(
         "postgresql+asyncpg",
-        username=service["user"],
+        username=endpoint.user,
         password=password,
-        host=service["host"],
-        port=port,
-        database=service["dbname"],
+        host=endpoint.host,
+        port=endpoint.port,
+        database=endpoint.dbname,
     ).render_as_string(hide_password=False)
 
 
@@ -299,7 +401,7 @@ def _run_wrapper(executable: Path, input_path: Path, output_path: Path, env: dic
     output_path.chmod(0o600)
 
 
-def _verify_arguments(args: argparse.Namespace) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+def _verify_arguments(args: argparse.Namespace) -> tuple[FrozenEndpoint, FrozenEndpoint, dict[str, str]]:
     if not RUN_ID_RE.fullmatch(args.run_id):
         raise VerificationError("run-id must contain 8-64 ASCII letters, digits, underscores, or hyphens")
     if not args.pg_service_file.is_file():
@@ -314,15 +416,21 @@ def _verify_arguments(args: argparse.Namespace) -> tuple[dict[str, str], dict[st
         raise VerificationError("storage upload and download wrappers must be supplied together")
     if args.storage_upload_wrapper is not None and args.encryptor is None:
         raise VerificationError("refusing to upload a plaintext backup; configure encryption wrappers")
-    source_service = _service_config(args.pg_service_file, args.source_service, ca_cert=args.ca_cert)
-    target_service = _service_config(args.pg_service_file, args.restore_service, ca_cert=args.ca_cert)
-    if source_service["dbname"] == target_service["dbname"]:
+    source_endpoint = _service_config(args.pg_service_file, args.source_service, ca_cert=args.ca_cert)
+    target_endpoint = _service_config(args.pg_service_file, args.restore_service, ca_cert=args.ca_cert)
+    if (
+        source_endpoint.host == target_endpoint.host
+        and source_endpoint.port == target_endpoint.port
+        and source_endpoint.dbname == target_endpoint.dbname
+    ):
         raise VerificationError("source and restore databases must be distinct")
     env = os.environ.copy()
-    env["PGSERVICEFILE"] = str(args.pg_service_file)
+    env.pop("PGSERVICE", None)
+    env.pop("PGSERVICEFILE", None)
     env["PGSSLMODE"] = "verify-full"
     env["PGSSLROOTCERT"] = str(args.ca_cert.expanduser().resolve())
-    return source_service, target_service, env
+    env["PGGSSENCMODE"] = "disable"
+    return source_endpoint, target_endpoint, env
 
 
 def main() -> int:
@@ -341,7 +449,7 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        source_service, target_service, env = _verify_arguments(args)
+        source_endpoint, target_endpoint, env = _verify_arguments(args)
         artifact_dir = args.artifact_dir.resolve()
         if not artifact_dir.is_relative_to(Path("/tmp").resolve()):
             raise VerificationError("verification artifacts must be created below /tmp")
@@ -354,25 +462,29 @@ def main() -> int:
             run_dir = Path(temp)
             run_dir.chmod(0o700)
             source_name, _ = _database_identity(
-                psql, args.source_service, args.run_id, env, run_dir, ca_cert=args.ca_cert
+                psql, source_endpoint, args.run_id, env, run_dir, log_tag="identity-source-preflight"
             )
             target_name, target_object_count = _database_identity(
-                psql, args.restore_service, args.run_id, env, run_dir, ca_cert=args.ca_cert
+                psql, target_endpoint, args.run_id, env, run_dir, log_tag="identity-restore-preflight"
             )
-            if source_name == target_name:
+            if (
+                source_endpoint.host == target_endpoint.host
+                and source_endpoint.port == target_endpoint.port
+                and source_name == target_name
+            ):
                 raise VerificationError("source and restore database identities must differ")
             if target_object_count != 0:
                 raise VerificationError("restore target must be an empty disposable database")
 
             password = env.get("PGPASSWORD")
-            source_url = _sqlalchemy_url(source_service, password or source_service.get("password"))
-            target_url = _sqlalchemy_url(target_service, password or target_service.get("password"))
-            source_revision = asyncio.run(_verify_schema(source_url, args.ca_cert))
+            source_url = _sqlalchemy_url(source_endpoint, password or source_endpoint.password)
+            target_url = _sqlalchemy_url(target_endpoint, password or target_endpoint.password)
+            source_revision = asyncio.run(_verify_schema(source_url, source_endpoint.ca_cert))
             source_counts = _psql_json(
-                psql, args.source_service, _row_count_query(), env, run_dir / "source-counts.stderr.log", ca_cert=args.ca_cert
+                psql, source_endpoint, _row_count_query(), env, run_dir / "source-counts.stderr.log"
             )
 
-            source_conninfo = _libpq_conninfo(args.source_service, args.ca_cert)
+            source_conninfo = _libpq_conninfo(source_endpoint)
             dump_path = run_dir / "logical-backup.dump"
             _run_process(
                 [
@@ -384,7 +496,7 @@ def main() -> int:
                     f"--file={dump_path}",
                     f"--dbname={source_conninfo}",
                 ],
-                env,
+                _endpoint_env(env, source_endpoint),
                 operation="pg_dump",
                 log_path=run_dir / "pg-dump.stderr.log",
             )
@@ -439,7 +551,14 @@ def main() -> int:
                 if _sha256(restore_dump) != plain_dump_sha:
                     raise VerificationError("decrypted backup checksum does not match the created logical dump")
 
-            restore_conninfo = _libpq_conninfo(args.restore_service, args.ca_cert)
+            # Recheck the marked, empty target on the frozen connection immediately before pg_restore.
+            pre_restore_target_name, pre_restore_object_count = _database_identity(
+                psql, target_endpoint, args.run_id, env, run_dir, log_tag="identity-restore-prerestore"
+            )
+            if pre_restore_target_name != target_name or pre_restore_object_count != 0:
+                raise VerificationError("restore target failed immediate pre-restore disposable/empty recheck")
+
+            restore_conninfo = _libpq_conninfo(target_endpoint)
             _run_process(
                 [
                     pg_restore,
@@ -451,18 +570,18 @@ def main() -> int:
                     f"--dbname={restore_conninfo}",
                     str(restore_dump),
                 ],
-                env,
+                _endpoint_env(env, target_endpoint),
                 operation="pg_restore into disposable target",
                 log_path=run_dir / "pg-restore.stderr.log",
             )
-            target_revision = asyncio.run(_verify_schema(target_url, args.ca_cert))
+            target_revision = asyncio.run(_verify_schema(target_url, target_endpoint.ca_cert))
             target_counts = _psql_json(
-                psql, args.restore_service, _row_count_query(), env, run_dir / "target-counts.stderr.log", ca_cert=args.ca_cert
+                psql, target_endpoint, _row_count_query(), env, run_dir / "target-counts.stderr.log"
             )
             if source_counts != target_counts:
                 raise VerificationError("restored table row counts do not match the disposable source")
             integrity = _psql_json(
-                psql, args.restore_service, _integrity_query(), env, run_dir / "integrity.stderr.log", ca_cert=args.ca_cert
+                psql, target_endpoint, _integrity_query(), env, run_dir / "integrity.stderr.log"
             )
             if any(int(value) != 0 for value in integrity.values()):
                 raise VerificationError("restored database failed FK/CHECK data integrity reconciliation")

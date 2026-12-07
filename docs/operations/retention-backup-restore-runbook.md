@@ -63,10 +63,10 @@ Raw `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` output for these comparisons is re
 ### 4.1 Safety gates (all must pass; otherwise the script exits non-zero)
 
 1. **Disposable identity:** both source and restore databases must have names beginning with `disposable_` **and** a database comment exactly equal to `DISPOSABLE_BACKUP_RESTORE_TEST:<run-id>`.
-2. **Public schema only:** the managed application schema must be `public`.
-3. **Empty restore target:** the restore database must contain zero tables.
-4. **Distinct databases:** source and restore must resolve to different database names.
-5. **TLS:** `PGSSLMODE=verify-full` and an existing CA certificate are mandatory.
+2. **Public schema only & database-wide empty target:** the managed application schema must be `public` with zero extra non-public schemas; `pg_dump` and `pg_restore` are scoped with `--schema=public`; and the restore target must have zero non-system relations across all non-system schemas both at preflight and on an **immediate recheck right before `pg_restore`**.
+3. **Frozen single-TCP endpoint (no post-preflight redirection):** the service file is parsed once at startup into an immutable single-host/single-port TCP endpoint for each database. Routing/auth overrides (`hostaddr`, `target_session_attrs`, `service`, `servicefile`, `channel_binding`, `sslnegotiation`, `load_balance_hosts`, comma-separated hosts/ports, Unix sockets) are rejected; `PGSERVICE` and `PGSERVICEFILE` are stripped from child client environments so edits to the service file between preflight and `pg_restore` cannot redirect clients; and all `psql`, `pg_dump`, `pg_restore`, and SQLAlchemy connections target the exact same frozen endpoint.
+4. **Distinct databases:** source and restore must resolve to different `(host, port, dbname)` endpoints.
+5. **TLS & no GSS downgrade:** `PGSSLMODE=verify-full`, explicit `sslmode=verify-full` + matching `sslrootcert` in each service section, `gssencmode=disable` (`PGGSSENCMODE=disable`), and live `pg_stat_ssl.ssl = true` are mandatory on every client invocation.
 6. **Artifacts:** verification artifacts must be created beneath `/tmp`, and private client logs are written with `0600` permissions.
 7. **Encryption:** uploads are refused unless an encryption wrapper is configured. Storage upload and download wrappers must be supplied together. A downloaded artifact must match the uploaded artifact's SHA-256 before restore.
 8. **Predicate safety:** credentials come from libpq service files and environment variables; the tool never embeds or prints DSNs or credentials. Failures print only a safe reason or exception type.
