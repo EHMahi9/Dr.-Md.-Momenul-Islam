@@ -108,31 +108,46 @@ def _select_grounded_evidence(
     return selected
 
 
-def _extract_context_preserving_snippet(raw_text: str, max_chars: int = 450) -> str:
-    """Extracts complete sentences/clauses from retrieved passage text without mid-word truncation."""
-    normalized = " ".join(ln.strip() for ln in re.split(r"\n+", raw_text.strip()) if ln.strip())
-    if len(normalized) <= max_chars:
-        return normalized
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", normalized) if s.strip()]
+_HIGH_URGENCY_MARKER_RE = re.compile(r"\b(immediate\s+action\s+required|call\s+999|go\s+to\s+a&e)\b", re.IGNORECASE)
+_MODERATE_URGENCY_MARKER_RE = re.compile(r"\b(urgent\s+advice|call\s+111)\b", re.IGNORECASE)
+
+
+def _extract_context_preserving_snippet(raw_text: str, max_chars: int = 1500) -> Optional[str]:
+    """
+    Preserves complete clinical sections and bullet items verbatim from retrieved NHS passages.
+    If an actionable warning/urgent section cannot fit without truncation, returns None so caller
+    abstains rather than silently dropping safety-critical context.
+    """
+    lines = [ln.strip() for ln in re.split(r"\n+", raw_text.strip()) if ln.strip()]
+    preserved = "\n".join(lines)
+    if not preserved:
+        return None
+    if len(preserved) <= max_chars:
+        return preserved
+
+    # Oversized passage: never drop an urgent/immediate-action section cleanly.
+    if _HIGH_URGENCY_MARKER_RE.search(preserved) or _MODERATE_URGENCY_MARKER_RE.search(preserved):
+        return None
+
     picked: List[str] = []
     total = 0
-    for sent in sentences:
+    for ln in lines:
         sep = 1 if picked else 0
-        if total + sep + len(sent) <= max_chars:
-            picked.append(sent)
-            total += sep + len(sent)
+        if total + sep + len(ln) <= max_chars:
+            picked.append(ln)
+            total += sep + len(ln)
         else:
             break
-    if picked:
-        return " ".join(picked)
-    cut = normalized[: max_chars - 3].rsplit(" ", 1)[0].rstrip()
-    return f"{cut}..." if cut else normalized[: max_chars - 3] + "..."
+    if not picked:
+        return None
+    return "\n".join(picked)
 
 
-def _extract_extractive_summary(selected_evidence: List[RetrievedEvidenceChunk]) -> str:
+def _extract_extractive_summary(selected_evidence: List[RetrievedEvidenceChunk]) -> Optional[str]:
     """
     Constructs a strictly extractive evidence summary verbatim from selected, relevance-verified NHS
     passages without invoking an external LLM or fabricating medical claims.
+    Returns None if any selected passage cannot preserve its complete actionable sections safely.
     """
     excerpts: List[str] = []
     for idx, chunk in enumerate(selected_evidence, start=1):
@@ -140,8 +155,64 @@ def _extract_extractive_summary(selected_evidence: List[RetrievedEvidenceChunk])
         if not raw_text:
             continue
         snippet = _extract_context_preserving_snippet(raw_text)
-        excerpts.append(f"[{idx}] {chunk.source_title} ({chunk.chunk_id}): {snippet}")
-    return "\n\n".join(excerpts)
+        if snippet is None:
+            return None
+        excerpts.append(f"[{idx}] {chunk.source_title} ({chunk.chunk_id}):\n{snippet}")
+    return "\n\n".join(excerpts) if excerpts else None
+
+
+def _extract_grounded_warnings_and_urgency(
+    selected_evidence: List[RetrievedEvidenceChunk],
+    outcome_state: RetrievalOutcomeState,
+) -> tuple[List[Dict[str, Any]], str]:
+    """
+    Extracts structured `warning_signs[]` and `urgency_level` strictly from explicit clinical
+    escalation sections present in the selected NHS passages.
+    """
+    warning_signs: List[Dict[str, Any]] = []
+    seen_desc = set()
+    has_immediate = False
+    has_urgent_advice = False
+
+    for chunk in selected_evidence:
+        lines = [ln.strip() for ln in re.split(r"\n+", (chunk.text or "").strip()) if ln.strip()]
+        if _HIGH_URGENCY_MARKER_RE.search(chunk.text or ""):
+            has_immediate = True
+        if _MODERATE_URGENCY_MARKER_RE.search(chunk.text or ""):
+            has_urgent_advice = True
+
+        active_heading: Optional[str] = None
+        section_items: List[str] = []
+
+        def _flush_section() -> None:
+            nonlocal active_heading, section_items
+            if active_heading:
+                combined = active_heading if not section_items else f"{active_heading} {'; '.join(section_items)}"
+                if combined not in seen_desc:
+                    seen_desc.add(combined)
+                    warning_signs.append({"description": combined, "severity": None})
+            active_heading = None
+            section_items = []
+
+        for ln in lines:
+            if _HIGH_URGENCY_MARKER_RE.search(ln) or _MODERATE_URGENCY_MARKER_RE.search(ln):
+                _flush_section()
+                active_heading = ln
+            elif active_heading is not None:
+                if ln.startswith(("Find your nearest", "Information:", "Do not drive")):
+                    _flush_section()
+                else:
+                    section_items.append(ln)
+        _flush_section()
+
+    if has_immediate:
+        urgency_level = "urgent_evaluation"
+    elif has_urgent_advice or outcome_state == RetrievalOutcomeState.LOW_CONFIDENCE_RETRIEVAL:
+        urgency_level = "professional_consultation"
+    else:
+        urgency_level = "general_information"
+
+    return warning_signs, urgency_level
 
 
 def _format_sources(selected_evidence: List[RetrievedEvidenceChunk]) -> List[Dict[str, Any]]:
@@ -350,9 +421,11 @@ def compat_health(request: Request) -> Response:
         retrieval_service = override() if override is not None else get_retrieval_service()
         if retrieval_service is None or retrieval_service.get_chunk_count() <= 0:
             return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"status": "unavailable"})
-        if hasattr(retrieval_service, "get_manifest_sha256"):
-            if retrieval_service.get_manifest_sha256().strip().lower() != FROZEN_NHS_CORPUS_MANIFEST_SHA256:
-                return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"status": "unavailable"})
+        manifest_getter = getattr(retrieval_service, "get_manifest_sha256", None)
+        if manifest_getter is None or not callable(manifest_getter):
+            return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"status": "unavailable"})
+        if str(manifest_getter()).strip().lower() != FROZEN_NHS_CORPUS_MANIFEST_SHA256:
+            return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"status": "unavailable"})
     except Exception:
         logger.warning("Compatibility health check failed: retrieval service unavailable")
         return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"status": "unavailable"})
@@ -538,6 +611,7 @@ async def compat_query(
         )
 
     sources = _format_sources(selected_evidence)
+    warning_signs, urgency_level = _extract_grounded_warnings_and_urgency(selected_evidence, outcome_state)
     if response_language == "bn":
         answer = (
             "অনুমোদিত এনএইচএস (NHS) তথ্যভান্ডার থেকে প্রাপ্ত প্রাসঙ্গিক নির্দেশনা (উদ্ধৃত অংশ):\n\n"
@@ -563,12 +637,6 @@ async def compat_query(
         prof_care = "If symptoms persist, worsen, or cause concern, please consult a qualified healthcare professional."
         payload_language = "en"
 
-    urgency_level = (
-        "professional_consultation"
-        if outcome_state == RetrievalOutcomeState.LOW_CONFIDENCE_RETRIEVAL
-        else "general_information"
-    )
-
     return JSONResponse(
         status_code=status.HTTP_200_OK,
         content={
@@ -578,7 +646,7 @@ async def compat_query(
             "response": {
                 "answer": answer,
                 "uncertainty": uncertainty,
-                "warning_signs": [],
+                "warning_signs": warning_signs,
                 "urgency_level": urgency_level,
                 "professional_care": prof_care,
                 "sources": sources,

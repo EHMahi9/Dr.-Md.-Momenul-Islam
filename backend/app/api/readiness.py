@@ -142,7 +142,15 @@ async def check_readiness(
         checks["manifest"] = False
         return False, {"status": "unhealthy", "checks": checks}
 
-    if active_manifest_sha256 is not None and active_manifest_sha256.strip().lower() != FROZEN_NHS_CORPUS_MANIFEST_SHA256:
+    in_prod = is_production_environment()
+
+    if active_manifest_sha256 is None:
+        if in_prod and retrieval_ready:
+            logger.error("Production readiness requires loaded NHS corpus manifest digest from retrieval service")
+            if include_diagnostics:
+                checks["retrieval_diagnostic"] = "Loaded retrieval manifest digest missing"
+            return False, {"status": "unhealthy", "checks": checks}
+    elif active_manifest_sha256.strip().lower() != FROZEN_NHS_CORPUS_MANIFEST_SHA256:
         logger.error("Active retrieval service loaded unexpected NHS manifest digest")
         if include_diagnostics:
             checks["retrieval_diagnostic"] = "Active retrieval manifest digest mismatch"
@@ -156,7 +164,6 @@ async def check_readiness(
         return False, {"status": "unhealthy", "checks": checks}
 
     # 5. Provider-aligned generation & viva_turns readiness
-    in_prod = is_production_environment()
     generation_enabled, eff_provider = _resolve_generation_flags()
 
     if not generation_enabled:

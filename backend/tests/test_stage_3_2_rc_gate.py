@@ -35,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.api.readiness import check_readiness
 from app.core.auth import create_candidate_token
-from app.core.config import resolve_database_config
+from app.core.config import FROZEN_NHS_CORPUS_MANIFEST_SHA256, resolve_database_config
 from app.core.database import configure_engine_options, get_db
 from app.main import SlidingWindowRateLimiter, create_app
 from app.models.schema import Base, Candidate
@@ -68,8 +68,42 @@ class _DeterministicCompatRetrieval(BaseRetrievalService):
     def get_chunk_count(self) -> int:
         return 119
 
+    def get_manifest_sha256(self) -> str:
+        return FROZEN_NHS_CORPUS_MANIFEST_SHA256
+
     def retrieve(self, query: str, top_k: int = 5) -> Tuple[str, List[RetrievedEvidenceChunk]]:
         low = query.lower()
+        if "high temperature" in low and "6-month-old" in low:
+            manifest_path = Path(__file__).resolve().parents[1] / "app" / "data" / "promoted_corpus_manifest.json"
+            chunks = json.loads(manifest_path.read_text(encoding="utf-8"))
+            hyb4 = next(c for c in chunks if c["chunk_id"] == "DOC-NHS-010-HYB-004")
+            return query.lower(), [
+                RetrievedEvidenceChunk(
+                    rank=1,
+                    chunk_id=hyb4["chunk_id"],
+                    parent_source_id=hyb4["parent_source_id"],
+                    source_title="High temperature (fever) in children",
+                    source_url=hyb4["requested_url"],
+                    text=hyb4["text"],
+                    rerank_score=0.7715,
+                    raw_dense_score=0.883,
+                    lexical_overlap=0.6364,
+                )
+            ]
+        if "oversized_urgent" in low:
+            return query.lower(), [
+                RetrievedEvidenceChunk(
+                    rank=1,
+                    chunk_id="DOC-NHS-010-HYB-004",
+                    parent_source_id="DOC-NHS-010",
+                    source_title="High temperature (fever) in children",
+                    source_url="https://www.nhs.uk/conditions/fever-in-children/",
+                    text=("General guidance line.\n" * 120) + "Immediate action required: Call 999 if unresponsive.",
+                    rerank_score=0.90,
+                    raw_dense_score=0.85,
+                    lexical_overlap=0.50,
+                )
+            ]
         if "diabetes" in low or "rare genetic" in low or "insufficient" in low:
             return query.lower(), [
                 RetrievedEvidenceChunk(
@@ -303,6 +337,47 @@ async def test_f1_compat_health_and_query_contract():
             jbn = r_bn.json()
             assert jbn["status"] == "success"
             assert jbn["language"] == "mixed"
+
+            # 6b. Real frozen DOC-NHS-010-HYB-004 preserves complete Immediate action required + warning_signs + urgency_level
+            r_fever = await client.post(
+                "/api/query",
+                json={"message": "How to treat a high temperature in a 6-month-old child?", "language": "en"},
+            )
+            assert r_fever.status_code == 200
+            jf = r_fever.json()
+            assert jf["status"] == "success"
+            fresp = jf["response"]
+            assert "immediate action required: call 999 if your child" in fresp["answer"].lower()
+            assert "has a stiff neck" in fresp["answer"].lower()
+            assert "does not fade when you press a glass against it" in fresp["answer"].lower()
+            assert fresp["urgency_level"] == "urgent_evaluation"
+            assert any("call 999" in ws["description"].lower() for ws in fresp["warning_signs"])
+            assert any("call 111" in ws["description"].lower() for ws in fresp["warning_signs"])
+
+            # 6c. Oversized passage whose warning section cannot fit intact abstains cleanly
+            r_over = await client.post("/api/query", json={"message": "oversized_urgent child fever"})
+            assert r_over.status_code == 200
+            assert r_over.json()["status"] == "insufficient_evidence"
+            assert r_over.json()["response"]["sources"] == []
+
+            # 6d. /api/health fails closed when retrieval lacks get_manifest_sha256() or has mismatching digest
+            class _NoDigestRetrieval:
+                def get_chunk_count(self) -> int:
+                    return 119
+            app.dependency_overrides[get_retrieval_service] = lambda: _NoDigestRetrieval()
+            h_nodigest = await client.get("/api/health")
+            assert h_nodigest.status_code == 503
+            assert h_nodigest.json() == {"status": "unavailable"}
+
+            class _BadDigestRetrieval:
+                def get_chunk_count(self) -> int:
+                    return 119
+                def get_manifest_sha256(self) -> str:
+                    return "0" * 64
+            app.dependency_overrides[get_retrieval_service] = lambda: _BadDigestRetrieval()
+            h_baddigest = await client.get("/api/health")
+            assert h_baddigest.status_code == 503
+            assert h_baddigest.json() == {"status": "unavailable"}
 
             # 7. Safety query succeeds BEFORE retrieval even when get_retrieval_service raises
             def _broken_retrieval():
@@ -544,7 +619,11 @@ asyncio.run(run_check())
                         clear=False,
                     ):
                         ok_mock, rep_mock = await check_readiness(
-                            db_chk, manifest_p, embeddings_p, retrieval_ready=True
+                            db_chk,
+                            manifest_p,
+                            embeddings_p,
+                            retrieval_ready=True,
+                            active_manifest_sha256=FROZEN_NHS_CORPUS_MANIFEST_SHA256,
                         )
                         assert not ok_mock and rep_mock["status"] == "not_ready"
 
@@ -559,20 +638,24 @@ asyncio.run(run_check())
                         clear=False,
                     ):
                         ok_ext, rep_ext = await check_readiness(
-                            db_chk, manifest_p, embeddings_p, retrieval_ready=True
+                            db_chk,
+                            manifest_p,
+                            embeddings_p,
+                            retrieval_ready=True,
+                            active_manifest_sha256=FROZEN_NHS_CORPUS_MANIFEST_SHA256,
                         )
                         assert not ok_ext and rep_ext["status"] == "not_ready"
             finally:
                 await prod_engine.dispose()
 
 
-def test_f1_hf_snapshot_safety_gate(tmp_path: Path):
+def test_f1_hf_snapshot_safety_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """
-    Verifies `_verify_hf_snapshot_safety` binds strictly to exact approved revisions and file digests,
-    rejecting missing approved revisions (no remote fallback), altered files, `.py` files, custom
-    `modules.json` classes, and pickle checkpoints.
+    Verifies `_verify_hf_snapshot_safety` strictly requires approved model IDs, ignores CWD rogue
+    directories, forbids unlisted files, and enforces exact pinned revisions, `.safetensors` weights,
+    built-in `modules.json` classes, and file-level SHA-256 digests.
     """
-    # 1. Exact approved cache revisions pass full digest verification when cache is present
+    # 1. Exact approved cache revisions pass full closed-set digest verification when cache is present
     hub_root = os.environ.get("HF_HUB_CACHE") or os.path.join(
         os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")),
         "hub",
@@ -583,8 +666,22 @@ def test_f1_hf_snapshot_safety_gate(tmp_path: Path):
         bge_dir = _verify_hf_snapshot_safety("BAAI/bge-reranker-v2-m3")
         assert bge_dir.endswith(APPROVED_HF_MODEL_SPECS["BAAI/bge-reranker-v2-m3"]["revision"])
 
-    # 2. Missing approved revision fails closed even if another revision dir exists (no remote fetch)
+    # 2. CWD directory spoofing cannot bypass cache revision & digest verification
+    spoof_dir = tmp_path / "intfloat" / "multilingual-e5-small"
+    spoof_dir.mkdir(parents=True)
+    (spoof_dir / "model.safetensors").write_bytes(b"spoofed")
     fake_hub = tmp_path / "hub"
+    fake_hub.mkdir()
+    monkeypatch.chdir(tmp_path)
+    with patch.dict(os.environ, {"HF_HUB_CACHE": str(fake_hub)}, clear=False):
+        with pytest.raises(RuntimeError, match="Approved local snapshot missing"):
+            _verify_hf_snapshot_safety("intfloat/multilingual-e5-small")
+
+    # Also refuses passing raw directory paths directly to _verify_hf_snapshot_safety
+    with pytest.raises(RuntimeError, match="Unapproved model identifier"):
+        _verify_hf_snapshot_safety(str(spoof_dir))
+
+    # 3. Missing approved revision fails closed even if another revision dir exists (no remote fetch)
     alt_snap = fake_hub / "models--intfloat--multilingual-e5-small" / "snapshots" / "ffffffffffffffffffffffffffffffffffffffff"
     alt_snap.mkdir(parents=True)
     (alt_snap / "model.safetensors").write_bytes(b"rogue")
@@ -593,54 +690,56 @@ def test_f1_hf_snapshot_safety_gate(tmp_path: Path):
         with pytest.raises(RuntimeError, match="Approved local snapshot missing"):
             _verify_hf_snapshot_safety("intfloat/multilingual-e5-small")
 
-    # 3. Altered load-affecting file inside approved revision dir fails SHA-256 verification
+    # 4. Build an approved-revision test dir under fake_hub to exercise unlisted/tampered/.py/pickle/modules checks
     approved_rev = APPROVED_HF_MODEL_SPECS["BAAI/bge-reranker-v2-m3"]["revision"]
-    tampered_snap = fake_hub / "models--BAAI--bge-reranker-v2-m3" / "snapshots" / approved_rev
-    tampered_snap.mkdir(parents=True)
-    for rel in APPROVED_HF_MODEL_SPECS["BAAI/bge-reranker-v2-m3"]["files"]:
-        p = tampered_snap / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"tampered")
+    bge_snap = fake_hub / "models--BAAI--bge-reranker-v2-m3" / "snapshots" / approved_rev
+
+    def _reset_bge_snap():
+        if bge_snap.exists():
+            import shutil
+            shutil.rmtree(bge_snap)
+        bge_snap.mkdir(parents=True)
+        for rel in APPROVED_HF_MODEL_SPECS["BAAI/bge-reranker-v2-m3"]["files"]:
+            p = bge_snap / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"stub")
+
     with patch.dict(os.environ, {"HF_HUB_CACHE": str(fake_hub)}, clear=False):
+        # 4a. Rejects altered load-affecting file digest
+        _reset_bge_snap()
         with pytest.raises(RuntimeError, match="Digest mismatch"):
             _verify_hf_snapshot_safety("BAAI/bge-reranker-v2-m3")
 
-    # 4. Rejects unapproved model ID
+        # 4b. Rejects unlisted optional config/tokenizer files before digesting
+        _reset_bge_snap()
+        (bge_snap / "generation_config.json").write_text('{"_from_model_config": true}', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="Unlisted file"):
+            _verify_hf_snapshot_safety("BAAI/bge-reranker-v2-m3")
+
+        # 4c. Rejects arbitrary .py inside approved snapshot (PYSEC-2026-4164)
+        _reset_bge_snap()
+        (bge_snap / "modeling_evil.py").write_text("print('pwn')", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="Disallowed Python file"):
+            _verify_hf_snapshot_safety("BAAI/bge-reranker-v2-m3")
+
+        # 4d. Rejects custom module class in modules.json inside snapshot
+        _reset_bge_snap()
+        (bge_snap / "modules.json").write_text(
+            json.dumps([{"idx": 0, "type": "custom_pkg.EvilPooling"}]),
+            encoding="utf-8",
+        )
+        with pytest.raises(RuntimeError, match="Unlisted file|Untrusted module class"):
+            _verify_hf_snapshot_safety("BAAI/bge-reranker-v2-m3")
+
+        # 4e. Rejects pickle .bin/.pt weights
+        _reset_bge_snap()
+        (bge_snap / "pytorch_model.bin").write_bytes(b"pickle")
+        with pytest.raises(RuntimeError, match="Disallowed pickle checkpoint"):
+            _verify_hf_snapshot_safety("BAAI/bge-reranker-v2-m3")
+
+    # 5. Rejects unapproved model ID
     with pytest.raises(RuntimeError, match="Unapproved model identifier"):
         _verify_hf_snapshot_safety("evil/unapproved-model")
-
-    # 5. Directory-level checks: rejects .py, custom modules.json, and pickle weights
-    safe_dir = tmp_path / "safe_snap"
-    safe_dir.mkdir()
-    (safe_dir / "model.safetensors").write_bytes(b"safe")
-    (safe_dir / "modules.json").write_text(
-        json.dumps([{"idx": 0, "type": "sentence_transformers.models.Transformer"}]),
-        encoding="utf-8",
-    )
-    _verify_hf_snapshot_safety(str(safe_dir))
-
-    py_dir = tmp_path / "py_snap"
-    py_dir.mkdir()
-    (py_dir / "model.safetensors").write_bytes(b"safe")
-    (py_dir / "modeling_evil.py").write_text("print('pwn')", encoding="utf-8")
-    with pytest.raises(RuntimeError, match="Disallowed Python file"):
-        _verify_hf_snapshot_safety(str(py_dir))
-
-    mod_dir = tmp_path / "mod_snap"
-    mod_dir.mkdir()
-    (mod_dir / "model.safetensors").write_bytes(b"safe")
-    (mod_dir / "modules.json").write_text(
-        json.dumps([{"idx": 0, "type": "custom_pkg.EvilPooling"}]),
-        encoding="utf-8",
-    )
-    with pytest.raises(RuntimeError, match="Untrusted module class"):
-        _verify_hf_snapshot_safety(str(mod_dir))
-
-    bin_dir = tmp_path / "bin_snap"
-    bin_dir.mkdir()
-    (bin_dir / "pytorch_model.bin").write_bytes(b"pickle")
-    with pytest.raises(RuntimeError, match="Disallowed pickle checkpoint"):
-        _verify_hf_snapshot_safety(str(bin_dir))
 
 
 @pytest.mark.asyncio
@@ -690,6 +789,17 @@ async def test_f1_unexpected_nhs_manifest_rejected_by_loader_and_readiness(tmp_p
                 active_manifest_sha256="0" * 64,
             )
             assert not ok_rogue_runtime and rep_rogue_runtime["status"] == "unhealthy"
+
+            # Production readiness must fail closed when loaded manifest digest is absent (None)
+            with patch.dict(os.environ, {"ENVIRONMENT": "production"}, clear=False):
+                ok_absent_prod, rep_absent_prod = await check_readiness(
+                    db_sess,
+                    manifest_p,
+                    embeddings_p,
+                    retrieval_ready=True,
+                    active_manifest_sha256=None,
+                )
+                assert not ok_absent_prod and rep_absent_prod["status"] == "unhealthy"
     finally:
         await mem_engine.dispose()
 

@@ -205,6 +205,7 @@ APPROVED_HF_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
         "files": {
             "1_Pooling/config.json": "987f7a67a38fa564c849bb5d277c52ab9088a84368fc0be31a354125aebb12a0",
+            "README.md": "0038de97aee16258cecbad7ffda4b4febd6953e747a00e0ddbc8e6ed241e9c1c",
             "config.json": "69137736cab8b8903a07fe8afaafdda25aac55415a12a55d1bffa9f581abf959",
             "model.safetensors": "1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477",
             "modules.json": "c6e29747481e8b5dd2b58401966aeac910de39092f90cda9a704b1545f902b04",
@@ -237,44 +238,45 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest().lower()
 
 
-def _resolve_approved_snapshot_dir(model_name_or_path: str) -> Tuple[str, Optional[str], Optional[Dict[str, str]]]:
-    """Resolves the exact approved local snapshot path and expected SHA-256 manifest, failing closed if absent."""
-    if os.path.isdir(model_name_or_path):
-        return model_name_or_path, None, None
-
-    spec = APPROVED_HF_MODEL_SPECS.get(model_name_or_path)
+def _resolve_approved_snapshot_dir(model_id: str) -> Tuple[str, str, Dict[str, str]]:
+    """
+    Resolves strictly the exact pinned cache snapshot directory for an approved model ID.
+    Never accepts arbitrary local or relative working-directory paths before consulting APPROVED_HF_MODEL_SPECS.
+    """
+    spec = APPROVED_HF_MODEL_SPECS.get(model_id)
     if spec is None:
-        raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Unapproved model identifier '{model_name_or_path}'")
+        raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Unapproved model identifier '{model_id}'")
 
     approved_rev = spec["revision"]
     hub_root = os.environ.get("HF_HUB_CACHE") or os.path.join(
         os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")),
         "hub",
     )
-    snap_dir = os.path.join(hub_root, f"models--{model_name_or_path.replace('/', '--')}", "snapshots", approved_rev)
+    snap_dir = os.path.join(hub_root, f"models--{model_id.replace('/', '--')}", "snapshots", approved_rev)
     if not os.path.isdir(snap_dir):
         raise RuntimeError(
-            f"SECURITY_MODEL_CHECK_FAILED: Approved local snapshot missing for {model_name_or_path} "
+            f"SECURITY_MODEL_CHECK_FAILED: Approved local snapshot missing for {model_id} "
             f"(revision={approved_rev})"
         )
     return snap_dir, approved_rev, spec["files"]
 
 
-def _verify_hf_snapshot_safety(model_name_or_path: str) -> str:
+def _verify_hf_snapshot_safety(model_id: str) -> str:
     """
     Validates local HuggingFace model snapshot contents before loading:
-    - Refuses unapproved model IDs or missing exact approved snapshot revision (no silent remote fetch).
-    - Refuses any custom Python modules (*.py) and enforces built-in sentence_transformers.models.* entries
-      in modules.json (mitigates PYSEC-2026-4164 / CVE-2026-68770).
-    - Requires model.safetensors and refuses pickle weight checkpoints (.bin/.pt/.pth/.pkl/.ckpt)
-      (mitigates GHSA-53q9-r3pm-6pq6 and GHSA-63cw-57p8-fm3p).
-    - Verifies exact SHA-256 digests of every load-affecting weight, config, and tokenizer artifact.
+    - Requires an exact approved model ID and pinned local cache snapshot revision (no CWD/arbitrary
+      directory bypass and no silent remote Hub fallback).
+    - Rejects ANY unlisted files (e.g., optional generation/tokenizer configs, custom *.py modules,
+      or pickle checkpoints .bin/.pt/.pth/.pkl/.ckpt).
+    - Enforces built-in sentence_transformers.models.* entries in modules.json (PYSEC-2026-4164 mitigation).
+    - Verifies exact SHA-256 digests of every file inside the closed snapshot allowlist.
     Returns verified local snapshot directory path.
     """
-    snap_dir, _approved_rev, expected_files = _resolve_approved_snapshot_dir(model_name_or_path)
+    snap_dir, _approved_rev, expected_files = _resolve_approved_snapshot_dir(model_id)
 
     has_safetensors = False
-    for _root, _dirs, files in os.walk(snap_dir):
+    actual_rel_files = set()
+    for root, _dirs, files in os.walk(snap_dir):
         for fname in files:
             low = fname.lower()
             if low.endswith(".py"):
@@ -283,8 +285,17 @@ def _verify_hf_snapshot_safety(model_name_or_path: str) -> str:
                 raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Disallowed pickle checkpoint '{fname}' in model snapshot")
             if low.endswith(".safetensors"):
                 has_safetensors = True
+            rel_path = os.path.relpath(os.path.join(root, fname), snap_dir).replace(os.sep, "/")
+            actual_rel_files.add(rel_path)
+
     if not has_safetensors:
-        raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Missing safetensors weights in snapshot for {model_name_or_path}")
+        raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Missing safetensors weights in snapshot for {model_id}")
+
+    unlisted = sorted(actual_rel_files - set(expected_files.keys()))
+    if unlisted:
+        raise RuntimeError(
+            f"SECURITY_MODEL_CHECK_FAILED: Unlisted file(s) in approved model snapshot for {model_id}: {unlisted}"
+        )
 
     modules_path = os.path.join(snap_dir, "modules.json")
     if os.path.isfile(modules_path):
@@ -299,18 +310,17 @@ def _verify_hf_snapshot_safety(model_name_or_path: str) -> str:
                     f"SECURITY_MODEL_CHECK_FAILED: Untrusted module class '{mod_type}' in modules.json"
                 )
 
-    if expected_files is not None:
-        for rel_path, expected_sha in expected_files.items():
-            full_path = os.path.join(snap_dir, rel_path)
-            if not os.path.isfile(full_path):
-                raise RuntimeError(
-                    f"SECURITY_MODEL_CHECK_FAILED: Required model file '{rel_path}' missing in {model_name_or_path}"
-                )
-            actual_sha = _sha256_file(full_path)
-            if actual_sha != expected_sha:
-                raise RuntimeError(
-                    f"SECURITY_MODEL_CHECK_FAILED: Digest mismatch for '{rel_path}' in {model_name_or_path}"
-                )
+    for rel_path, expected_sha in expected_files.items():
+        full_path = os.path.join(snap_dir, rel_path)
+        if not os.path.isfile(full_path):
+            raise RuntimeError(
+                f"SECURITY_MODEL_CHECK_FAILED: Required model file '{rel_path}' missing in {model_id}"
+            )
+        actual_sha = _sha256_file(full_path)
+        if actual_sha != expected_sha:
+            raise RuntimeError(
+                f"SECURITY_MODEL_CHECK_FAILED: Digest mismatch for '{rel_path}' in {model_id}"
+            )
 
     return snap_dir
 
@@ -326,14 +336,17 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
     def __init__(self):
         print(f"[RetrievalService] Initializing {settings.RETRIEVAL_STRATEGY} with active candidate: {settings.ACTIVE_RETRIEVAL_CANDIDATE}...")
         
-        # 1. Load & Verify Approved NHS Corpus Manifest (fail closed on path or digest mismatch)
+        # 1. Load & Verify Approved NHS Corpus Manifest from a single byte read (no TOCTOU race)
         manifest_path = os.path.abspath(
             os.environ.get("CORPUS_MANIFEST_PATH") or settings.CORPUS_MANIFEST_PATH
         )
         if not os.path.exists(manifest_path):
             raise FileNotFoundError(f"Corpus manifest missing at: {manifest_path}")
 
-        manifest_sha256 = _sha256_file(manifest_path)
+        with open(manifest_path, "rb") as f:
+            raw_manifest_bytes = f.read()
+
+        manifest_sha256 = hashlib.sha256(raw_manifest_bytes).hexdigest().lower()
         if manifest_sha256 != FROZEN_NHS_CORPUS_MANIFEST_SHA256:
             raise RuntimeError(
                 f"APPROVED_CORPUS_MANIFEST_MISMATCH: Corpus manifest digest {manifest_sha256} does not match "
@@ -341,9 +354,7 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
             )
         self.manifest_path = manifest_path
         self.manifest_sha256 = manifest_sha256
-
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            self.chunks = json.load(f)
+        self.chunks = json.loads(raw_manifest_bytes.decode("utf-8"))
             
         self.chunks_by_id = {c["chunk_id"]: c for c in self.chunks}
         source_count = len(set(c["parent_source_id"] for c in self.chunks))

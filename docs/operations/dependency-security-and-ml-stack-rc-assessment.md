@@ -33,6 +33,7 @@ The RC neural retrieval runtime (`FrozenDualAnchorRetrievalService` in `backend/
 | `config.json` | `69137736cab8b8903a07fe8afaafdda25aac55415a12a55d1bffa9f581abf959` | Model architecture (`BertModel`), no remote/attn injection |
 | `modules.json` | `c6e29747481e8b5dd2b58401966aeac910de39092f90cda9a704b1545f902b04` | Built-in `sentence_transformers.models.{Transformer,Pooling,Normalize}` only |
 | `1_Pooling/config.json` | `987f7a67a38fa564c849bb5d277c52ab9088a84368fc0be31a354125aebb12a0` | Pooling config |
+| `README.md` | `0038de97aee16258cecbad7ffda4b4febd6953e747a00e0ddbc8e6ed241e9c1c` | Snapshot card (closed allowlist) |
 | `sentence_bert_config.json` | `948201d8329907aae938fa62f9ceeed53f5694dacc2b87b9f3b78b37ee986529` | Sequence length / casing config |
 | `tokenizer.json` | `0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39` | Fast tokenizer definition |
 | `tokenizer_config.json` | `a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b` | Tokenizer behavior config |
