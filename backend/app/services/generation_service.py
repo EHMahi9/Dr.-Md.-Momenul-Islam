@@ -463,8 +463,11 @@ def get_viva_generation_service() -> BaseGenerationService:
     which enforces clean abstention / service-unavailable semantics.
     """
     global _viva_generation_service_instance
+    from app.core.config import is_production_environment
+    if is_production_environment() and isinstance(_viva_generation_service_instance, DeterministicVivaGenerationFixture):
+        _viva_generation_service_instance = None
+
     if _viva_generation_service_instance is None:
-        from app.core.config import is_production_environment
         default_gen = get_generation_service()
         if default_gen.is_generation_enabled():
             _viva_generation_service_instance = default_gen

@@ -199,6 +199,63 @@ class BaseRetrievalService(ABC):
         """Return total chunks indexed."""
         pass
 
+def _verify_hf_snapshot_safety(model_name_or_path: str) -> Optional[str]:
+    """
+    Validates local HuggingFace model snapshot contents before loading:
+    - Refuses any custom Python modules (*.py) and enforces built-in sentence_transformers.models.* entries
+      in modules.json (mitigates PYSEC-2026-4164 / CVE-2026-68770).
+    - Requires model.safetensors and refuses pickle weight checkpoints (.bin/.pt/.pth/.pkl/.ckpt)
+      (mitigates GHSA-53q9-r3pm-6pq6 and GHSA-63cw-57p8-fm3p).
+    Returns pinned snapshot revision hex if found in local cache, else None.
+    """
+    snapshot_dirs: List[str] = []
+    pinned_rev: Optional[str] = None
+    if os.path.isdir(model_name_or_path):
+        snapshot_dirs.append(model_name_or_path)
+    else:
+        hub_root = os.environ.get("HF_HUB_CACHE") or os.path.join(
+            os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")),
+            "hub",
+        )
+        repo_dir = os.path.join(hub_root, f"models--{model_name_or_path.replace('/', '--')}", "snapshots")
+        if os.path.isdir(repo_dir):
+            candidates = sorted(
+                d for d in os.listdir(repo_dir)
+                if os.path.isdir(os.path.join(repo_dir, d))
+            )
+            if candidates:
+                pinned_rev = candidates[-1]
+                snapshot_dirs.append(os.path.join(repo_dir, pinned_rev))
+
+    for snap_dir in snapshot_dirs:
+        has_safetensors = False
+        for root, _dirs, files in os.walk(snap_dir):
+            for fname in files:
+                low = fname.lower()
+                if low.endswith(".py"):
+                    raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Disallowed Python file '{fname}' in model snapshot")
+                if low.endswith((".bin", ".pt", ".pth", ".pkl", ".pickle", ".ckpt")):
+                    raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Disallowed pickle checkpoint '{fname}' in model snapshot")
+                if low.endswith(".safetensors"):
+                    has_safetensors = True
+        if not has_safetensors:
+            raise RuntimeError(f"SECURITY_MODEL_CHECK_FAILED: Missing safetensors weights in snapshot for {model_name_or_path}")
+
+        modules_path = os.path.join(snap_dir, "modules.json")
+        if os.path.isfile(modules_path):
+            with open(modules_path, "r", encoding="utf-8") as mf:
+                modules_cfg = json.load(mf)
+            if not isinstance(modules_cfg, list):
+                raise RuntimeError("SECURITY_MODEL_CHECK_FAILED: Invalid modules.json structure")
+            for mod in modules_cfg:
+                mod_type = mod.get("type", "") if isinstance(mod, dict) else ""
+                if not isinstance(mod_type, str) or not mod_type.startswith("sentence_transformers.models."):
+                    raise RuntimeError(
+                        f"SECURITY_MODEL_CHECK_FAILED: Untrusted module class '{mod_type}' in modules.json"
+                    )
+    return pinned_rev
+
+
 class FrozenDualAnchorRetrievalService(BaseRetrievalService):
     """
     Production prototype wrapper around Strategy 5 with Promoted Candidate B:
@@ -228,9 +285,20 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
                 "are unavailable in production environment; refusing silent downgrade."
             )
 
+        offline_only = os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+
         if SentenceTransformer is not None:
             print(f"[RetrievalService] Loading dense model: {settings.DENSE_MODEL_NAME}...")
-            self.dense_model = SentenceTransformer(settings.DENSE_MODEL_NAME, device="cpu")
+            dense_rev = _verify_hf_snapshot_safety(settings.DENSE_MODEL_NAME)
+            st_kwargs: Dict[str, Any] = {
+                "device": "cpu",
+                "trust_remote_code": False,
+                "local_files_only": offline_only,
+                "model_kwargs": {"use_safetensors": True},
+            }
+            if dense_rev is not None:
+                st_kwargs["revision"] = dense_rev
+            self.dense_model = SentenceTransformer(settings.DENSE_MODEL_NAME, **st_kwargs)
         else:
             print("[RetrievalService] WARNING: Using non-clinical test/dev fallback dense encoder (sentence_transformers unavailable).")
             class _DevFallbackDenseModel:
@@ -247,7 +315,17 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
 
         if CrossEncoder is not None:
             print(f"[RetrievalService] Loading cross-encoder: {settings.RERANKER_MODEL_NAME}...")
-            self.reranker = CrossEncoder(settings.RERANKER_MODEL_NAME, device="cpu", max_length=512)
+            rerank_rev = _verify_hf_snapshot_safety(settings.RERANKER_MODEL_NAME)
+            ce_kwargs: Dict[str, Any] = {
+                "device": "cpu",
+                "max_length": 512,
+                "trust_remote_code": False,
+                "local_files_only": offline_only,
+                "automodel_args": {"use_safetensors": True},
+            }
+            if rerank_rev is not None:
+                ce_kwargs["revision"] = rerank_rev
+            self.reranker = CrossEncoder(settings.RERANKER_MODEL_NAME, **ce_kwargs)
         else:
             print("[RetrievalService] WARNING: Using non-clinical test/dev fallback cross-encoder (sentence_transformers unavailable).")
             class _DevFallbackCrossEncoder:

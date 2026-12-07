@@ -95,11 +95,15 @@ The following parameters are formally locked and empirically validated:
 
 ## 5. Verified API Endpoints
 
+- `GET /api/health`: Minimal unversioned health compatibility endpoint (`{"status": "ok"}` / sanitized `503`).
+- `POST /api/query`: Documented unversioned compatibility query endpoint with pre-retrieval safety gate, bounded retrieval, extractive evidence-only grounding, insufficient-evidence handling, and traceable NHS sources (`docs/08-api-specification.md` §§4–9).
 - `GET /api/v1/health`: Service health, active container ID, loaded models, corpus chunk count, candidate hashes, generation status.
+- `GET /api/v1/ready`: Readiness probe (`status: "ready"`, `mode: "evidence_only"` in production when `GENERATION_ENABLED=false`; `generation=false`, `viva_turns=false`, `secrets=true`).
 - `POST /api/v1/chat`: Multi-turn clinical consultation pipeline supporting English, বাংলা, and Banglish.
 - `GET /api/v1/corpus`: Active clinical corpus metadata and condition inventory.
 - `POST /api/v1/query/understand`: Query understanding, slot extraction, and red-flag classification.
 - `POST /api/v1/retrieve`: Standalone Strategy 5 dual-anchor retrieval with cross-encoder reranking.
+- `POST /api/v1/sessions` / `POST /api/v1/sessions/{session_id}/turns` / `POST /api/v1/sessions/{session_id}/resume`: Surgical viva examination runtime endpoints.
 
 ---
 

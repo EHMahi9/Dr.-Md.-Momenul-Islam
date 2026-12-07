@@ -31,6 +31,7 @@ from app.core.config import (
     validate_b1_transaction_generation_policy,
     validate_production_database_config,
 )
+from app.api.compat import compat_router, make_compat_error_response
 from app.api.endpoints import router as api_router
 from app.services.retrieval_service import get_retrieval_service
 
@@ -77,6 +78,8 @@ def _extract_payload_too_large(exc: BaseException) -> Optional[_PayloadTooLargeE
 def _validate_framing_headers(
     headers: List[Tuple[bytes, bytes]],
     max_body_bytes: int,
+    *,
+    path: str = "",
 ) -> Optional[JSONResponse]:
     """
     Strictly validates HTTP framing headers before body consumption:
@@ -166,6 +169,12 @@ def _validate_framing_headers(
                 content={"detail": "INVALID_CONTENT_LENGTH_HEADER: Unparseable integer Content-Length rejected."},
             )
         if declared_len > max_body_bytes:
+            if path == "/api/query":
+                return make_compat_error_response(
+                    status_code=413,
+                    code="message_too_long",
+                    message=f"Request payload ({declared_len} bytes) exceeds {max_body_bytes} byte limit.",
+                )
             return JSONResponse(
                 status_code=413,
                 content={"detail": f"PAYLOAD_TOO_LARGE: Content-Length {declared_len} exceeds {max_body_bytes} byte (128 KiB) limit."},
@@ -198,7 +207,8 @@ class RequestBodySizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        header_err = _validate_framing_headers(list(scope.get("headers") or ()), self.max_body_bytes)
+        req_path = scope.get("path", "")
+        header_err = _validate_framing_headers(list(scope.get("headers") or ()), self.max_body_bytes, path=req_path)
         if header_err is not None:
             await header_err(scope, receive, send)
             return
@@ -211,6 +221,12 @@ class RequestBodySizeLimitMiddleware:
         sent_413 = False
 
         def _make_413_response(observed: int) -> JSONResponse:
+            if req_path == "/api/query":
+                return make_compat_error_response(
+                    status_code=413,
+                    code="message_too_long",
+                    message=f"Streamed request body ({observed} bytes) exceeds {self.max_body_bytes} byte limit.",
+                )
             return JSONResponse(
                 status_code=413,
                 content={
@@ -525,7 +541,11 @@ class SlidingWindowRateLimitMiddleware:
         trusted_nets = self.limiter.trusted_proxy_networks or self.limiter.trusted_proxies
         client_ip = _resolve_client_identity_ip(scope, trusted_nets)
 
-        if path in (f"{settings.API_V1_PREFIX}/health", f"{settings.API_V1_PREFIX}/ready"):
+        if path in (
+            "/api/health",
+            f"{settings.API_V1_PREFIX}/health",
+            f"{settings.API_V1_PREFIX}/ready",
+        ):
             allowed, rem, retry = self.limiter.check_and_record(("probe", client_ip), self.probe_max_requests)
             return allowed, self.probe_max_requests, rem, retry
 
@@ -560,21 +580,30 @@ class SlidingWindowRateLimitMiddleware:
             return
 
         if not allowed:
-            resp = JSONResponse(
-                status_code=429,
-                content={
-                    "detail": (
-                        f"RATE_LIMIT_EXCEEDED: Limit of {limit} requests per "
-                        f"{int(self.limiter.window_seconds)}s window exceeded."
-                    )
-                },
-                headers={
-                    "Retry-After": str(retry_after),
-                    "X-RateLimit-Limit": str(limit),
-                    "X-RateLimit-Remaining": "0",
-                    "X-RateLimit-Scope": "process-local",
-                },
-            )
+            rl_headers = {
+                "Retry-After": str(retry_after),
+                "X-RateLimit-Limit": str(limit),
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Scope": "process-local",
+            }
+            if scope.get("path") == "/api/query":
+                resp = make_compat_error_response(
+                    status_code=429,
+                    code="rate_limited",
+                    message=f"Rate limit of {limit} requests per {int(self.limiter.window_seconds)}s window exceeded.",
+                    headers=rl_headers,
+                )
+            else:
+                resp = JSONResponse(
+                    status_code=429,
+                    content={
+                        "detail": (
+                            f"RATE_LIMIT_EXCEEDED: Limit of {limit} requests per "
+                            f"{int(self.limiter.window_seconds)}s window exceeded."
+                        )
+                    },
+                    headers=rl_headers,
+                )
             await resp(scope, receive, send)
             return
 
@@ -655,10 +684,17 @@ class SanitizedInternalErrorMiddleware:
             )
             if response_started:
                 raise
-            resp = JSONResponse(
-                status_code=500,
-                content={"detail": "INTERNAL_SERVER_ERROR: An unexpected internal error occurred."},
-            )
+            if path == "/api/query":
+                resp = make_compat_error_response(
+                    status_code=500,
+                    code="internal_error",
+                    message="An unexpected internal error occurred.",
+                )
+            else:
+                resp = JSONResponse(
+                    status_code=500,
+                    content={"detail": "INTERNAL_SERVER_ERROR: An unexpected internal error occurred."},
+                )
             await resp(scope, receive, send)
 
 
@@ -693,7 +729,7 @@ class SecurityHeadersMiddleware:
         return (
             path == sessions_prefix
             or path.startswith(f"{sessions_prefix}/")
-            or path in (f"{settings.API_V1_PREFIX}/chat", f"{settings.API_V1_PREFIX}/retrieve")
+            or path in ("/api/query", f"{settings.API_V1_PREFIX}/chat", f"{settings.API_V1_PREFIX}/retrieve")
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -948,6 +984,7 @@ def create_app(
         hsts_enabled=sec.hsts_enabled,
     )
 
+    app_instance.include_router(compat_router, prefix="/api")
     app_instance.include_router(api_router, prefix=settings.API_V1_PREFIX)
 
     @app_instance.get("/")

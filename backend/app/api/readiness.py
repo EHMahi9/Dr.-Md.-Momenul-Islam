@@ -131,12 +131,11 @@ async def check_readiness(
     if not generation_enabled:
         checks["secrets"] = True  # No external LLM key required while disabled
         if in_prod:
-            # Viva /sessions/{id}/turns fails closed with 503 when generation is disabled in production.
+            # Evidence-only production mode (Petition #1F Blocker A): retrieval & safety evidence pipeline
+            # is ready (HTTP 200), while viva /turns generation remains explicitly disabled (HTTP 503).
             checks["generation"] = False
             checks["viva_turns"] = False
-            if include_diagnostics:
-                checks["generation_diagnostic"] = "Generation disabled in production; viva /turns unavailable"
-            return False, {"status": "not_ready", "checks": checks}
+            return True, {"status": "ready", "mode": "evidence_only", "checks": checks}
 
         # Non-production: DeterministicVivaGenerationFixture serves viva turns cleanly (<0.05s << 120s lease).
         checks["generation"] = True
