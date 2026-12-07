@@ -202,3 +202,93 @@ async def test_idempotency_cleanup_observes_30_day_grace_and_is_repeat_safe(sqli
         assert await cleanup_expired_idempotency_records(db, now=now, batch_size=1) == 0
         remaining = set((await db.execute(select(IdempotencyRecord.id))).scalars().all())
         assert remaining == {in_grace.id, active.id}
+
+
+@pytest.mark.asyncio
+async def test_idempotency_cleanup_does_not_delete_lease_renewed_between_select_and_delete(tmp_path, monkeypatch):
+    db_file = tmp_path / "concurrent_renew.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", echo=False)
+    attach_sqlite_foreign_key_listener(engine)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    now = datetime.now(timezone.utc)
+    stale_rec = _idempotency_record(
+        now, key="renew-race-key", lease_expires_at=now - timedelta(days=31), status="CLAIMED"
+    )
+    async with factory() as seed_db:
+        seed_db.add(stale_rec)
+        await seed_db.commit()
+
+    try:
+        from app.services import idempotency_service
+
+        renewed_once = False
+        orig_execute = AsyncSession.execute
+
+        async def _interleave_renew(self, statement, *args, **kwargs):
+            nonlocal renewed_once
+            sql_text = str(statement)
+            if not renewed_once and "DELETE FROM idempotency_records" in sql_text:
+                renewed_once = True
+                # Separate SQLite connection renews lease_expires_at after cleanup selected the row ID
+                async with factory() as writer_db:
+                    row = (
+                        await writer_db.execute(
+                            select(IdempotencyRecord).where(IdempotencyRecord.id == stale_rec.id)
+                        )
+                    ).scalar_one()
+                    row.lease_expires_at = now + timedelta(minutes=10)
+                    await writer_db.commit()
+            return await orig_execute(self, statement, *args, **kwargs)
+
+        monkeypatch.setattr(AsyncSession, "execute", _interleave_renew)
+        async with factory() as purge_db:
+            deleted_count = await cleanup_expired_idempotency_records(purge_db, now=now, batch_size=10)
+        assert renewed_once is True
+        assert deleted_count == 0
+
+        async with factory() as verify_db:
+            still_exists = (
+                await verify_db.execute(select(IdempotencyRecord).where(IdempotencyRecord.id == stale_rec.id))
+            ).scalar_one_or_none()
+            assert still_exists is not None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_retention_purge_worker_loop_logs_sanitized_errors(caplog, monkeypatch):
+    import logging
+    from app.main import retention_purge_worker_loop
+
+    calls = 0
+
+    async def _fast_sleep(_sec):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise asyncio.CancelledError()
+
+    class _FailCtx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    async def _boom(_db):
+        raise RuntimeError("secret-dsn=postgresql://user:pw@host/db raw exception text")
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+    monkeypatch.setattr("app.core.database.async_session_factory", lambda: _FailCtx())
+    monkeypatch.setattr("app.services.session_service.purge_expired_sessions_atomic", _boom)
+
+    with caplog.at_level(logging.ERROR, logger="dr_momenul_islam"):
+        await retention_purge_worker_loop(interval_sec=1)
+
+    assert "RuntimeError" in caplog.text
+    assert "secret-dsn" not in caplog.text
+    assert "postgresql://" not in caplog.text
+    assert "Traceback" not in caplog.text

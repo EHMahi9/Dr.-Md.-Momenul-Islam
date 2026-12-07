@@ -744,3 +744,200 @@ async def test_exact_schema_parity_rejects_unexpected_columns_defaults_constrain
                     await conn.execute(text("DROP TABLE rogue_table"))
                 async with eng.connect() as conn:
                     assert await conn.run_sync(collect_schema_invariant_errors) == []
+
+                # Part B3: Partial, expression, or non-btree substitutes for 0002 indexes are rejected
+                async with eng.begin() as conn:
+                    await conn.execute(text("DROP INDEX ix_candidate_sessions_expires_at"))
+                    await conn.execute(
+                        text(
+                            "CREATE INDEX ix_candidate_sessions_expires_at "
+                            "ON candidate_sessions (expires_at) WHERE expires_at IS NOT NULL"
+                        )
+                    )
+                async with eng.connect() as conn:
+                    errs = await conn.run_sync(collect_schema_invariant_errors)
+                    assert any("partial index substitute rejected" in e for e in errs), errs
+
+                async with eng.begin() as conn:
+                    await conn.execute(text("DROP INDEX ix_candidate_sessions_expires_at"))
+                    await conn.execute(
+                        text(
+                            "CREATE INDEX ix_candidate_sessions_expires_at "
+                            "ON candidate_sessions USING hash (expires_at)"
+                        )
+                    )
+                async with eng.connect() as conn:
+                    errs = await conn.run_sync(collect_schema_invariant_errors)
+                    assert any("unexpected index access method 'hash'" in e for e in errs), errs
+
+
+@pytest.mark.asyncio
+async def test_populated_0001_to_0002_upgrade_and_legacy_0001_brownfield_adoption_on_live_tls_pg():
+    pg_bin = _resolve_pg_bin_dir_or_fail()
+    with tempfile.TemporaryDirectory(prefix="alembic_0001_0002_") as td:
+        pki = create_ephemeral_pki(td)
+        with run_ephemeral_tls_postgres(
+            pg_bin,
+            td,
+            cert_file=pki["valid_crt"],
+            key_file=pki["valid_key"],
+            ca_file=pki["ca_crt"],
+            ssl_on=True,
+        ) as tls_url:
+            env_prod = _prod_env(tls_url, pki["ca_crt"])
+
+            # Part A: Populated 0001_initial_viva_schema -> upgrade head (0002_retention_purge)
+            up_0001 = subprocess.run(
+                [sys.executable, "-m", "alembic", "-c", "alembic.ini", "upgrade", "0001_initial_viva_schema"],
+                cwd=str(BACKEND_DIR),
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert up_0001.returncode == 0, f"stdout={up_0001.stdout}\nstderr={up_0001.stderr}"
+
+            async with _open_tls_pg_engine(tls_url, pki["ca_crt"]) as (eng, _):
+                async with eng.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "INSERT INTO candidates (id, external_id, status, created_at) "
+                            "VALUES ('c-1', 'ext-1', 'ACTIVE', NOW())"
+                        )
+                    )
+                    await conn.execute(
+                        text(
+                            "INSERT INTO candidate_sessions "
+                            "(id, candidate_id, session_state, turn_counter, process_generation_id, version, idle_ttl_sec, created_at, expires_at, last_activity_at) "
+                            "VALUES ('s-1', 'c-1', 'ACTIVE', 1, 'gen-1', 1, 900, NOW(), NOW() + interval '1 hour', NOW())"
+                        )
+                    )
+                    await conn.execute(
+                        text(
+                            "INSERT INTO candidate_turns "
+                            "(id, session_id, turn_index, turn_state, retrieval_state, eval_state, user_input, safe_response, version, created_at) "
+                            "VALUES ('t-1', 's-1', 1, 'FINALIZED', 'COMPLETED', 'EVALUATED', 'q', 'a', 1, NOW())"
+                        )
+                    )
+                    await conn.execute(
+                        text(
+                            "INSERT INTO evaluations "
+                            "(id, turn_id, score, rubric_version, rubric_scores, unsafe_drain_flag, eval_outcome, created_at) "
+                            "VALUES ('e-1', 't-1', 0.9, 'VIVA_RUBRIC_2026_V1', '{\"safety\": 1.0}'::json, false, 'EVALUATED', NOW())"
+                        )
+                    )
+                    await conn.execute(
+                        text(
+                            "INSERT INTO emergency_audits (id, session_id, query_intent_category, input_length_chars, reason_code, timestamp) "
+                            "VALUES ('a-1', 's-1', 'EMERGENCY', 10, 'CODE', NOW())"
+                        )
+                    )
+                    await conn.execute(
+                        text(
+                            "INSERT INTO idempotency_records "
+                            "(id, candidate_id, endpoint, operation, idempotency_key, canonical_request_hash, status, owner_lease_token, epoch, lease_expires_at, created_at, updated_at) "
+                            "VALUES ('i-1', 'c-1', '/api/v1/sessions', 'POST', 'k-1', '" + "a" * 64 + "', 'COMPLETED', 'tok-1', 1, NOW() + interval '1 hour', NOW(), NOW())"
+                        )
+                    )
+                    await conn.execute(
+                        text(
+                            "INSERT INTO nonce_ledger (id, candidate_id, nonce_hex, expires_at, created_at) "
+                            "VALUES ('n-1', 'c-1', '" + "b" * 64 + "', NOW() + interval '1 hour', NOW())"
+                        )
+                    )
+
+            up_head = subprocess.run(
+                [sys.executable, "-m", "alembic", "-c", "alembic.ini", "upgrade", "head"],
+                cwd=str(BACKEND_DIR),
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert up_head.returncode == 0, f"stdout={up_head.stdout}\nstderr={up_head.stderr}"
+
+            vp = subprocess.run(
+                [sys.executable, "-m", "app.core.migrations", "verify-prod"],
+                cwd=str(BACKEND_DIR),
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert vp.returncode == 0, vp.stderr
+            assert json.loads(vp.stdout)["revision"] == BASELINE_REVISION
+
+            async with _open_tls_pg_engine(tls_url, pki["ca_crt"]) as (eng, _):
+                async with eng.connect() as conn:
+                    for tbl in ("candidates", "candidate_sessions", "candidate_turns", "evaluations", "emergency_audits", "idempotency_records", "nonce_ledger"):
+                        cnt = (await conn.execute(text(f"SELECT COUNT(*) FROM {tbl}"))).scalar_one()
+                        assert cnt == 1, f"Row lost in {tbl} during 0001 -> 0002 upgrade"
+
+                # Reset DB to unversioned legacy 0001 schema (without the 3 0002 retention indexes)
+                async with eng.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "DROP TABLE IF EXISTS alembic_version, nonce_ledger, idempotency_records, "
+                            "emergency_audits, evaluations, candidate_turns, candidate_sessions, candidates CASCADE"
+                        )
+                    )
+                    await conn.run_sync(Base.metadata.create_all)
+                    await conn.run_sync(ensure_schema_upgrades)
+                    await conn.execute(text("DROP INDEX ix_candidate_sessions_expires_at"))
+                    await conn.execute(text("DROP INDEX ix_candidate_sessions_created_at"))
+                    await conn.execute(text("DROP INDEX ix_idempotency_records_lease_expires_at"))
+
+            # Default stamp-brownfield must refuse stamping 0002 head when 0002 indexes are absent
+            refuse_head = subprocess.run(
+                [sys.executable, "-m", "app.core.migrations", "stamp-brownfield"],
+                cwd=str(BACKEND_DIR),
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert refuse_head.returncode != 0
+            assert "BROWNFIELD_STAMP_REFUSED" in refuse_head.stderr
+
+            # Documented adoption path: stamp-brownfield --legacy-0001 -> alembic upgrade head -> verify-prod + check
+            legacy_stamp = subprocess.run(
+                [sys.executable, "-m", "app.core.migrations", "stamp-brownfield", "--legacy-0001"],
+                cwd=str(BACKEND_DIR),
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert legacy_stamp.returncode == 0, f"stdout={legacy_stamp.stdout}\nstderr={legacy_stamp.stderr}"
+            assert json.loads(legacy_stamp.stdout)["post_verify_revision"] == "0001_initial_viva_schema"
+
+            up_legacy = subprocess.run(
+                [sys.executable, "-m", "alembic", "-c", "alembic.ini", "upgrade", "head"],
+                cwd=str(BACKEND_DIR),
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert up_legacy.returncode == 0, f"stdout={up_legacy.stdout}\nstderr={up_legacy.stderr}"
+
+            vp2 = subprocess.run(
+                [sys.executable, "-m", "app.core.migrations", "verify-prod"],
+                cwd=str(BACKEND_DIR),
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert vp2.returncode == 0, vp2.stderr
+            assert json.loads(vp2.stdout)["revision"] == BASELINE_REVISION
+
+            chk = subprocess.run(
+                [sys.executable, "-m", "alembic", "-c", "alembic.ini", "check"],
+                cwd=str(BACKEND_DIR),
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert chk.returncode == 0, f"alembic check failed:\n{chk.stdout}\n{chk.stderr}"

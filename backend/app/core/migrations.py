@@ -40,6 +40,14 @@ except ImportError:
 
 
 BASELINE_REVISION = "0002_retention_purge"
+LEGACY_0001_REVISION = "0001_initial_viva_schema"
+_RETENTION_0002_INDEX_NAMES = frozenset(
+    {
+        "ix_candidate_sessions_created_at",
+        "ix_candidate_sessions_expires_at",
+        "ix_idempotency_records_lease_expires_at",
+    }
+)
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 _ALEMBIC_INI_PATH = _BACKEND_DIR / "alembic.ini"
 _ALEMBIC_SCRIPT_DIR = _BACKEND_DIR / "alembic"
@@ -416,27 +424,57 @@ def _check_validator(validator_key: str, sqltext: Optional[str]) -> bool:
     return False
 
 
-def collect_schema_invariant_errors(sync_conn) -> list[str]:
+def _schema_tables_for_revision(target_revision: Optional[str]) -> tuple[ExpectedTableSpec, ...]:
+    if target_revision is None or target_revision == BASELINE_REVISION:
+        return EXPECTED_SCHEMA_TABLES
+    if target_revision == LEGACY_0001_REVISION:
+        return tuple(
+            ExpectedTableSpec(
+                name=t.name,
+                pk_columns=t.pk_columns,
+                pg_pk_name=t.pg_pk_name,
+                columns=t.columns,
+                fks=t.fks,
+                uniques=t.uniques,
+                checks=t.checks,
+                indexes=tuple(
+                    idx for idx in t.indexes if idx.name not in _RETENTION_0002_INDEX_NAMES
+                ),
+            )
+            for t in EXPECTED_SCHEMA_TABLES
+        )
+    raise ValueError(f"Unsupported target schema revision for verification: {target_revision!r}")
+
+
+def collect_schema_invariant_errors(
+    sync_conn,
+    *,
+    expected_tables: Optional[Sequence[ExpectedTableSpec]] = None,
+) -> list[str]:
     """
     Pure read-only exact structural & semantic schema verifier across all 7 ORM tables.
     Enforces exact parity (zero missing AND zero unexpected objects) across:
       - Managed tables in current_schema() (only the 7 ORM tables + alembic_version permitted),
       - Column names, types, nullability, and server defaults (no unexpected defaults),
       - Primary keys, Foreign keys (+ ON DELETE), Unique constraints, Validated CHECK constraints,
-      - Explicit indexes (excluding PostgreSQL constraint-backing indexes reported via duplicates_constraint).
+      - Explicit indexes (excluding PostgreSQL constraint-backing indexes reported via duplicates_constraint),
+        rejecting invalid, unready, partial, expression, or non-btree index substitutes.
     Returns an empty list when all invariants hold, otherwise concrete mismatch reasons.
     Never performs DDL or mutating queries.
     """
+    table_specs = tuple(expected_tables) if expected_tables is not None else EXPECTED_SCHEMA_TABLES
     inspector = inspect(sync_conn)
     dialect_name = sync_conn.dialect.name
     errors: list[str] = []
     existing_tables = set(inspector.get_table_names())
-    expected_table_names = {spec.name for spec in EXPECTED_SCHEMA_TABLES}
+    expected_table_names = {spec.name for spec in table_specs}
     unexpected_tables = sorted(existing_tables - expected_table_names - {"alembic_version"})
     if unexpected_tables:
         errors.append(f"unexpected table(s) present: {unexpected_tables}")
 
     pg_unvalidated_checks: set[tuple[str, str]] = set()
+    pg_index_meta: dict[tuple[str, str], dict[str, Any]] = {}
+    sqlite_partial_indexes: set[tuple[str, str]] = set()
     if dialect_name == "postgresql":
         rows = sync_conn.execute(
             text(
@@ -451,7 +489,41 @@ def collect_schema_invariant_errors(sync_conn) -> list[str]:
             if not convalidated:
                 pg_unvalidated_checks.add((str(relname), str(conname)))
 
-    for table_spec in EXPECTED_SCHEMA_TABLES:
+        idx_rows = sync_conn.execute(
+            text(
+                "SELECT t.relname, ic.relname, ix.indisvalid, ix.indisready, ix.indislive, "
+                "(ix.indpred IS NOT NULL) AS is_partial, "
+                "(ix.indexprs IS NOT NULL) AS is_expression, "
+                "am.amname "
+                "FROM pg_index ix "
+                "JOIN pg_class ic ON ic.oid = ix.indexrelid "
+                "JOIN pg_class t ON t.oid = ix.indrelid "
+                "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                "JOIN pg_am am ON am.oid = ic.relam "
+                "WHERE n.nspname = current_schema()"
+            )
+        ).fetchall()
+        for relname, idx_name, is_valid, is_ready, is_live, is_partial, is_expr, amname in idx_rows:
+            pg_index_meta[(str(relname), str(idx_name))] = {
+                "valid": bool(is_valid),
+                "ready": bool(is_ready),
+                "live": bool(is_live),
+                "partial": bool(is_partial),
+                "expression": bool(is_expr),
+                "amname": str(amname),
+            }
+    elif dialect_name == "sqlite":
+        sq_rows = sync_conn.execute(
+            text(
+                "SELECT tbl_name, name, sql FROM sqlite_master "
+                "WHERE type = 'index' AND sql IS NOT NULL"
+            )
+        ).fetchall()
+        for tbl_name, idx_name, idx_sql in sq_rows:
+            if re.search(r"\bWHERE\b", str(idx_sql), flags=re.IGNORECASE):
+                sqlite_partial_indexes.add((str(tbl_name), str(idx_name)))
+
+    for table_spec in table_specs:
         tname = table_spec.name
         if tname not in existing_tables:
             errors.append(f"missing table {tname!r}")
@@ -622,6 +694,22 @@ def collect_schema_invariant_errors(sync_conn) -> list[str]:
                 errors.append(
                     f"{tname}: missing index {idx_spec.name!r} (cols={idx_spec.column_names}, unique={idx_spec.unique})"
                 )
+                continue
+            if dialect_name == "postgresql":
+                meta = pg_index_meta.get((tname, idx_spec.name))
+                if meta is None:
+                    errors.append(f"{tname}: missing pg_index catalog metadata for {idx_spec.name!r}")
+                else:
+                    if not (meta["valid"] and meta["ready"] and meta["live"]):
+                        errors.append(f"{tname}: index {idx_spec.name!r} is not valid/ready/live ({meta})")
+                    if meta["partial"]:
+                        errors.append(f"{tname}: partial index substitute rejected for {idx_spec.name!r}")
+                    if meta["expression"]:
+                        errors.append(f"{tname}: expression index substitute rejected for {idx_spec.name!r}")
+                    if meta["amname"] != "btree":
+                        errors.append(f"{tname}: unexpected index access method {meta['amname']!r} for {idx_spec.name!r}")
+            elif (tname, idx_spec.name) in sqlite_partial_indexes:
+                errors.append(f"{tname}: partial index substitute rejected for {idx_spec.name!r}")
 
     return errors
 
@@ -662,7 +750,10 @@ def verify_production_schema(sync_conn, *, expected_head: Optional[str] = None) 
             f"SCHEMA_MIGRATION_ERROR: database Alembic revision {current_rev!r} does not match expected head {target_head!r}; run 'alembic upgrade head'."
         )
 
-    invariant_errors = collect_schema_invariant_errors(sync_conn)
+    invariant_errors = collect_schema_invariant_errors(
+        sync_conn,
+        expected_tables=_schema_tables_for_revision(target_head),
+    )
     if invariant_errors:
         raise RuntimeError(
             "SCHEMA_MIGRATION_ERROR: production schema invariants failed despite matching revision "
@@ -678,6 +769,7 @@ def verify_brownfield_database(sync_conn, *, expected_head: Optional[str] = None
     CHECK semantics, or index is missing or invalid, or if alembic_version holds a conflicting revision.
     """
     target_head = expected_head or get_expected_alembic_head()
+    expected_tables = _schema_tables_for_revision(target_head)
     errors: list[str] = []
 
     versions = _read_alembic_versions(sync_conn)
@@ -695,7 +787,7 @@ def verify_brownfield_database(sync_conn, *, expected_head: Optional[str] = None
                 f"alembic_version already contains non-head revision state {versions!r} (expected absent, empty, or {target_head!r})"
             )
 
-    errors.extend(collect_schema_invariant_errors(sync_conn))
+    errors.extend(collect_schema_invariant_errors(sync_conn, expected_tables=expected_tables))
     if errors:
         raise RuntimeError(
             "BROWNFIELD_STAMP_REFUSED: database failed conservative pre-stamp verification: "
@@ -707,7 +799,7 @@ def verify_brownfield_database(sync_conn, *, expected_head: Optional[str] = None
         "expected_head": target_head,
         "alembic_version_state": alembic_state,
         "already_at_head": already_at_head,
-        "table_count": len(EXPECTED_SCHEMA_TABLES),
+        "table_count": len(expected_tables),
     }
 
 
@@ -749,9 +841,10 @@ def stamp_verified_brownfield_database(
     environ: Optional[Mapping[str, str]] = None,
     alembic_ini_path: Optional[Path] = None,
     script_location: Optional[Path] = None,
+    target_revision: Optional[str] = None,
 ) -> dict[str, Any]:
     """
-    Strictly verifies an existing PostgreSQL database before stamping the baseline head revision.
+    Strictly verifies an existing PostgreSQL database before stamping the verified revision.
     Never creates/alters application tables and leaves the DB untouched if any invariant fails.
     """
     env_map = dict(environ or os.environ)
@@ -762,17 +855,17 @@ def stamp_verified_brownfield_database(
         database_url=db_cfg.normalized_url,
         environ=env_map,
     )
-    expected_head = get_expected_alembic_head(cfg)
+    expected_rev = target_revision or get_expected_alembic_head(cfg)
 
-    report = asyncio.run(_run_readonly_migration_check(db_cfg, "verify-brownfield", expected_head))
+    report = asyncio.run(_run_readonly_migration_check(db_cfg, "verify-brownfield", expected_rev))
     if report["already_at_head"]:
         return {**report, "stamped": False}
 
-    command.stamp(cfg, expected_head)
-    post = asyncio.run(_run_readonly_migration_check(db_cfg, "verify-prod", expected_head))
+    command.stamp(cfg, expected_rev)
+    post = asyncio.run(_run_readonly_migration_check(db_cfg, "verify-prod", expected_rev))
     return {
         "verified": True,
-        "expected_head": expected_head,
+        "expected_head": expected_rev,
         "stamped": True,
         "post_verify_revision": post["revision"],
         "target": db_cfg.redacted_target,
@@ -802,6 +895,7 @@ def verify_brownfield_database_cli(
     environ: Optional[Mapping[str, str]] = None,
     alembic_ini_path: Optional[Path] = None,
     script_location: Optional[Path] = None,
+    target_revision: Optional[str] = None,
 ) -> dict[str, Any]:
     env_map = dict(environ or os.environ)
     db_cfg = _resolve_cli_db_config(env_map)
@@ -811,8 +905,8 @@ def verify_brownfield_database_cli(
         database_url=db_cfg.normalized_url,
         environ=env_map,
     )
-    expected_head = get_expected_alembic_head(cfg)
-    return asyncio.run(_run_readonly_migration_check(db_cfg, "verify-brownfield", expected_head))
+    expected_rev = target_revision or get_expected_alembic_head(cfg)
+    return asyncio.run(_run_readonly_migration_check(db_cfg, "verify-brownfield", expected_rev))
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -824,14 +918,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         choices=("verify-prod", "verify-brownfield", "stamp-brownfield"),
         help="Read-only verification or verified brownfield stamp operation.",
     )
+    parser.add_argument(
+        "--legacy-0001",
+        action="store_true",
+        help="Verify/stamp an unversioned legacy 0001 schema (without 0002 retention indexes) before running 'alembic upgrade head'.",
+    )
     args = parser.parse_args(argv)
+    target_rev = LEGACY_0001_REVISION if args.legacy_0001 else None
     try:
         if args.action == "verify-prod":
+            if args.legacy_0001:
+                raise ValueError("--legacy-0001 is only valid with verify-brownfield or stamp-brownfield")
             out = verify_production_database_cli()
         elif args.action == "verify-brownfield":
-            out = verify_brownfield_database_cli()
+            out = verify_brownfield_database_cli(target_revision=target_rev)
         else:
-            out = stamp_verified_brownfield_database()
+            out = stamp_verified_brownfield_database(target_revision=target_rev)
         print(json.dumps(out, sort_keys=True))
         return 0
     except Exception as exc:

@@ -217,7 +217,10 @@ async def cleanup_expired_idempotency_records(
                 break
 
             result = await session.execute(
-                delete(IdempotencyRecord).where(IdempotencyRecord.id.in_(record_ids))
+                delete(IdempotencyRecord).where(
+                    IdempotencyRecord.id.in_(record_ids),
+                    IdempotencyRecord.lease_expires_at <= cutoff,
+                )
             )
             await session.commit()
             total_deleted += int(result.rowcount or 0)

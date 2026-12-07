@@ -616,7 +616,7 @@ async def retention_purge_worker_loop(interval_sec: int = 3600):
                             idempotency_purged_count,
                         )
             except Exception as e:
-                logger.error(f"Retention purge worker execution error: {e}", exc_info=True)
+                logger.error("Retention purge worker execution failed (%s)", type(e).__name__)
     except asyncio.CancelledError:
         logger.info("Retention purge worker cancelled cleanly during application shutdown")
 
