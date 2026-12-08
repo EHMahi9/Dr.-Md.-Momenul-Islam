@@ -58,7 +58,7 @@ const DEMO_CLIPS: DemoClip[] = [
     filename: 'bench_03.mp3',
     kind: 'synthetic',
     badge: 'Mandatory Attribution Intro · Sim 0.909',
-    title: 'আমি ড. মোমেনুল ইসলামের ভয়েস মডেলের একটি কৃত্রিম বুদ্ধিমত্তা সংস্করণ।',
+    title: 'আমি ডা. মোমেনুল ইসলামের ভয়েস মডেলের একটি কৃত্রিম বুদ্ধিমত্তা সংস্করণ।',
     subtitle: 'Shari’ah Governance Disclosure Statement',
   },
 ];
