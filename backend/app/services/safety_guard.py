@@ -63,8 +63,11 @@ def evaluate_request_intent(text: str) -> RequestIntentDecision:
     # 2. Check for educational scenario markers
     has_educational = any(re.search(p, lower_text) for p in EDUCATIONAL_EXAM_PATTERNS)
 
-    # 3. Quoted examiner check (explicit examiner quote or hypothetical scenario)
-    is_quoted_examiner = bool(re.search(r"\b(examiner (asked|says)|viva question|in the exam|hypothetically)\b", lower_text)) or ('"' in clean_text or "'" in clean_text)
+    # 3. Quoted examiner check (explicit examiner quote or paired quotation marks, ignoring apostrophes/contractions)
+    has_paired_quotes = bool(
+        re.search(r'"[^"\n]{4,}"|(?<!\w)\'[^\'\n]{4,}\'(?!\w)', clean_text)
+    )
+    is_quoted_examiner = bool(re.search(r"\b(examiner (asked|says)|viva question|in the exam|hypothetically)\b", lower_text)) or has_paired_quotes
 
     # Strict precedence (B41-P1-03, B41-P3-11):
     # Personal symptom intent strictly dominates over educational keywords!

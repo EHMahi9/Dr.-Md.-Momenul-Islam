@@ -31,6 +31,7 @@ from app.services.extractive_formatter import (
     _extract_extractive_summary,
     _extract_grounded_warnings,
     _select_grounded_evidence,
+    build_localized_extractive_summary,
 )
 from app.services.generation_service import (
     BaseGenerationService,
@@ -477,7 +478,10 @@ async def compat_query(
 
     # 5. Grounded extractive evidence-only success response (§5)
     selected_evidence = _select_grounded_evidence(evidence, max_chunks=2, min_score=0.35)
-    extractive_body = _extract_extractive_summary(selected_evidence)
+    extractive_body, used_bn = build_localized_extractive_summary(
+        selected_evidence,
+        preferred_language=response_language,
+    )
     if not selected_evidence or not extractive_body:
         return JSONResponse(
             status_code=status.HTTP_200_OK,
@@ -488,20 +492,30 @@ async def compat_query(
         )
 
     sources = _format_sources(selected_evidence)
-    warning_signs = _extract_grounded_warnings(selected_evidence)
+    warning_signs = _extract_grounded_warnings(
+        selected_evidence,
+        preferred_language="bn" if used_bn else "en",
+    )
     urgency_level = _determine_query_urgency_level(qu_result, pre_safety)
     if response_language == "bn":
-        answer = (
-            "অনুমোদিত এনএইচএস (NHS) তথ্যভান্ডার থেকে প্রাপ্ত প্রাসঙ্গিক নির্দেশনা (উদ্ধৃত অংশ):\n\n"
-            f"{extractive_body}"
-        )
+        if used_bn:
+            answer = (
+                "যাচাইকৃত এনএইচএস (NHS England) নির্দেশিকার বাংলা অনুবাদ (মূল ইংরেজি উদ্ধৃতি তথ্যসূত্রে):\n\n"
+                f"{extractive_body}"
+            )
+            payload_language = "bn"
+        else:
+            answer = (
+                "অনুমোদিত এনএইচএস (NHS) তথ্যভান্ডার থেকে প্রাপ্ত প্রাসঙ্গিক নির্দেশনা (উদ্ধৃত অংশ):\n\n"
+                f"{extractive_body}"
+            )
+            payload_language = "mixed" if re.search(r"[A-Za-z]{3,}", extractive_body) else "bn"
         uncertainty = (
             "এটি কেবল অনুমোদিত উৎস থেকে প্রাপ্ত সাধারণ স্বাস্থ্য তথ্য; এই সিস্টেম রোগ নির্ণয় বা চিকিৎসা পরীক্ষা করতে পারে না।"
             if outcome_state == RetrievalOutcomeState.SUPPORTED_RETRIEVAL
             else "উপলব্ধ তথ্যের আত্মবিশ্বাস মাঝারি স্তরের; সঠিক মূল্যায়নের জন্য চিকিৎসকের পরামর্শ নিন।"
         )
         prof_care = "উপসর্গ অব্যাহত থাকলে, বাড়তে থাকলে বা উদ্বেগজনক মনে হলে অনুগ্রহ করে যোগ্য স্বাস্থ্যসেবা পেশাদারের পরামর্শ নিন।"
-        payload_language = "mixed" if re.search(r"[A-Za-z]{3,}", extractive_body) else "bn"
     else:
         answer = (
             "Relevant clinical guidance retrieved from approved NHS England sources (evidence-only excerpts):\n\n"

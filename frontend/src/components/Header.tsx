@@ -77,14 +77,28 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 flex-shrink-0">
-          <button
-            type="button"
-            onClick={() => onResponseLangChange(responseLang === 'bn' ? 'en' : 'bn')}
+          <div
+            role="group"
+            aria-label={s.langTooltip}
             title={s.langTooltip}
-            className="inline-flex items-center px-2 py-1 rounded-lg text-[11px] font-semibold border border-stone-200 dark:border-slate-700 bg-stone-50 dark:bg-slate-800 text-stone-700 dark:text-slate-200 hover:border-teal-500 transition-colors"
+            className="inline-flex items-center bg-stone-100 dark:bg-slate-800 p-0.5 rounded-lg border border-stone-200 dark:border-slate-700 text-[11px]"
           >
-            {uiLang === 'bn' ? 'EN' : 'বাংলা'}
-          </button>
+            {(['auto', 'bn', 'en'] as const).map((langOpt) => (
+              <button
+                key={langOpt}
+                type="button"
+                onClick={() => onResponseLangChange(langOpt)}
+                aria-pressed={responseLang === langOpt}
+                className={`px-2 py-0.5 rounded-md font-semibold transition-colors cursor-pointer ${
+                  responseLang === langOpt
+                    ? 'bg-white dark:bg-slate-900 text-teal-800 dark:text-teal-200 shadow-sm'
+                    : 'text-stone-500 dark:text-slate-400 hover:text-stone-800 dark:hover:text-white'
+                }`}
+              >
+                {langOpt === 'auto' ? (uiLang === 'bn' ? 'স্বয়ংক্রিয়' : 'Auto') : langOpt === 'bn' ? 'বাংলা' : 'EN'}
+              </button>
+            ))}
+          </div>
 
           {hasMessages && (
             <button

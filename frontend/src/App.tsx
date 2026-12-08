@@ -485,7 +485,6 @@ export const App: React.FC = () => {
           isLoading={isLoading}
           uiLang={uiLang}
           responseLang={responseLang}
-          onResponseLangChange={setResponseLang}
           voiceEnabled={voiceEnabled}
           onToggleVoiceEnabled={() => setVoiceEnabled((prev) => !prev)}
         />

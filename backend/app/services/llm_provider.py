@@ -260,15 +260,15 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                         model_name=model_name
                     )
                 else:
-                    last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
-                    logger.warning(f"[OpenAICompatibleProvider] Attempt {attempt} failed: {last_error}")
+                    last_error = f"HTTP {resp.status_code}"
+                    logger.warning(f"[OpenAICompatibleProvider] Attempt {attempt} failed: HTTP {resp.status_code}")
 
             except requests.Timeout:
                 last_error = f"Request timed out after {request.timeout_seconds}s"
                 logger.warning(f"[OpenAICompatibleProvider] Attempt {attempt} timeout")
             except Exception as e:
-                last_error = f"Connection error: {str(e)}"
-                logger.warning(f"[OpenAICompatibleProvider] Attempt {attempt} error: {e}")
+                last_error = f"Connection error: {type(e).__name__}"
+                logger.warning(f"[OpenAICompatibleProvider] Attempt {attempt} error: {type(e).__name__}")
 
             if attempt <= self.max_retries:
                 time.sleep(1.0 * attempt)

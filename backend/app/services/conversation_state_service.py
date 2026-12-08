@@ -64,8 +64,8 @@ PRECIPITATING_EVENT_PATTERNS = [
     (r'\b(pore\s*jai\s*nai|no\s*(?:trauma\s+or\s+)?injury|kichu\s*hoy\s*nai|emnitei|spontaneous|without\s+(?:any\s+)?(?:injury|trauma|falling))\b|(আঘাত\s*পাইনি|আঘাত\s*ছাড়া|এমনিতেই)', "no_trauma_reported"),
     # Trauma / Sprain / Fall (Out-of-corpus in 14 NHS active conditions)
     (r'\b(pore\s*gechi|achhar|twisting|twist|moshkacche|moshke|sprain|injury|sports|fell|tripped|slip)\b|(আঘাত|মচকে|পড়ে\s*গেছি|পড়ে\s*গেছি)', "sprain/injury"),
-    # Cut / Wound / Laceration (DOC-NHS-006) — exclude explicit nosebleed queries so nose bleeding is not tagged as a cut
-    (r'(?!.*(?:\b(?:nak|naak|nose)\b|নাক))(?:\b(kete\s*geche|kete|churi|knife|glass|blade|bleeding|wound|cut|laceration)\b|(কেটে\s*গেছে|কেটে|রক্তপাত|রক্ত\s*পড়ছে|রক্ত\s*পড়ছে|ক্ষত))', "cut/wound"),
+    # Cut / Wound / Laceration (DOC-NHS-006) — nasal queries filtered linearly in extract_attributes()
+    (r'\b(kete\s*geche|kete|churi|knife|glass|blade|bleeding|wound|cut|laceration)\b|(কেটে\s*গেছে|কেটে|রক্তপাত|রক্ত\s*পড়ছে|রক্ত\s*পড়ছে|ক্ষত)', "cut/wound"),
     # Thermal burn / Scald (DOC-NHS-005)
     (r'\b(gorom\s*tel|gorom\s*pani|pure\s*geche|pure|hot\s*oil|hot\s*water|fire|steam|burn|scald)\b|(পুড়ে\s*গেছে|পুড়ে|গরম\s*তেল|গরম\s*পানি)', "thermal_burn"),
     # Insect bite / sting (DOC-NHS-011)
@@ -210,7 +210,11 @@ class ConversationStateService:
                 break
 
         # 2. Precipitating event / Mechanism
+        has_nasal_mention = bool(re.search(r'(?:\b(?:nak|naak|nakdiye|nose|nosebleed)\b|নাক)', t_lower))
+        has_explicit_cut_word = bool(re.search(r'(?:\b(?:kete\s*geche|kete|churi|knife|glass|blade|cut|laceration)\b|কেটে|কাটা)', t_lower))
         for pattern, evt in PRECIPITATING_EVENT_PATTERNS:
+            if evt == "cut/wound" and has_nasal_mention and not has_explicit_cut_word:
+                continue
             if re.search(pattern, t_lower, re.IGNORECASE):
                 if evt == "no_trauma_reported":
                     extracted["relevant_negatives"].append("no trauma / injury reported")
@@ -386,6 +390,21 @@ class ConversationStateService:
         Generate candidate clarification questions tailored to the current context.
         """
         loc_label = state.body_location or "body"
+        _BODY_LOC_BN_MAP = {
+            "eye": "চোখের",
+            "eyes": "চোখের",
+            "ears": "কানের",
+            "nose": "নাকের",
+            "leg/foot": "পা বা গোড়ালির",
+            "arm/hand": "হাতের",
+            "head": "মাথার",
+            "chest": "বুকের",
+            "abdomen/stomach": "পেটের",
+            "lower back/back": "কোমর বা পিঠের",
+            "back": "পিঠের",
+            "body": "শরীরের",
+        }
+        loc_bn = _BODY_LOC_BN_MAP.get(loc_label, "শরীরের")
         candidates: List[QuestionCandidate] = []
 
         # 1. Precipitating Event / Mechanism Candidate
@@ -396,7 +415,7 @@ class ConversationStateService:
             ambiguity_reduction=0.30,
             corpus_relevance=0.35,
             question_en=f"To provide relevant first aid information for {loc_label} pain, could you please specify what happened?",
-            question_bn=f"{loc_label} ব্যথার সঠিক প্রাথমিক তথ্যের জন্য অনুগ্রহ করে জানান: এটি কি মচকে যাওয়া বা আঘাতের ব্যথা, কেটে যাওয়া বা রক্তপাত, পুড়ে যাওয়া, নাকি কোনো ফোলা বা পোকার কামড়?",
+            question_bn=f"{loc_bn} ব্যথার সঠিক প্রাথমিক তথ্যের জন্য অনুগ্রহ করে জানান: এটি কি মচকে যাওয়া বা আঘাতের ব্যথা, কেটে যাওয়া বা রক্তপাত, পুড়ে যাওয়া, নাকি কোনো ফোলা বা পোকার কামড়?",
             options_en=[
                 "Sprain or injury from a fall / twist",
                 "Cut, scrape or bleeding wound",
@@ -583,23 +602,34 @@ class ConversationStateService:
 
         top_chunk = evidence[0]
         top_score = top_chunk.rerank_score
-        top_source = top_chunk.parent_source_id
+
+        def _matched_doc_score(doc_id: str, min_score: float = 0.35) -> Optional[float]:
+            for idx, chunk in enumerate(evidence[:3]):
+                if chunk.parent_source_id == doc_id and (idx == 0 or chunk.rerank_score >= min_score):
+                    return chunk.rerank_score
+            return None
 
         # Specific clinical domain matching against active 14 NHS sources
         if state.precipitating_event:
             evt = state.precipitating_event
-            if "cut" in evt and (top_source == "DOC-NHS-006" or any(e.parent_source_id == "DOC-NHS-006" for e in evidence[:3])):
-                state.clarification_state = ClarificationState.RESOLVED
-                state.stopping_reason = "Sufficient grounding in NHS Cuts & Grazes."
-                return EvidenceSufficiencyState.SUFFICIENT, ConversationAction.ANSWER, f"High-confidence match with NHS Cuts & Grazes (score: {top_score:.4f})."
-            elif ("thermal" in evt or "burn" in evt) and (top_source == "DOC-NHS-005" or any(e.parent_source_id == "DOC-NHS-005" for e in evidence[:3])):
-                state.clarification_state = ClarificationState.RESOLVED
-                state.stopping_reason = "Sufficient grounding in NHS Burns & Scalds."
-                return EvidenceSufficiencyState.SUFFICIENT, ConversationAction.ANSWER, f"High-confidence match with NHS Burns & Scalds (score: {top_score:.4f})."
-            elif "insect" in evt and (top_source == "DOC-NHS-011" or any(e.parent_source_id == "DOC-NHS-011" for e in evidence[:3])):
-                state.clarification_state = ClarificationState.RESOLVED
-                state.stopping_reason = "Sufficient grounding in NHS Insect Bites & Stings."
-                return EvidenceSufficiencyState.SUFFICIENT, ConversationAction.ANSWER, f"High-confidence match with NHS Insect Bites & Stings (score: {top_score:.4f})."
+            if "cut" in evt:
+                matched_score = _matched_doc_score("DOC-NHS-006")
+                if matched_score is not None:
+                    state.clarification_state = ClarificationState.RESOLVED
+                    state.stopping_reason = "Sufficient grounding in NHS Cuts & Grazes."
+                    return EvidenceSufficiencyState.SUFFICIENT, ConversationAction.ANSWER, f"High-confidence match with NHS Cuts & Grazes (score: {matched_score:.4f})."
+            elif "thermal" in evt or "burn" in evt:
+                matched_score = _matched_doc_score("DOC-NHS-005")
+                if matched_score is not None:
+                    state.clarification_state = ClarificationState.RESOLVED
+                    state.stopping_reason = "Sufficient grounding in NHS Burns & Scalds."
+                    return EvidenceSufficiencyState.SUFFICIENT, ConversationAction.ANSWER, f"High-confidence match with NHS Burns & Scalds (score: {matched_score:.4f})."
+            elif "insect" in evt:
+                matched_score = _matched_doc_score("DOC-NHS-011")
+                if matched_score is not None:
+                    state.clarification_state = ClarificationState.RESOLVED
+                    state.stopping_reason = "Sufficient grounding in NHS Insect Bites & Stings."
+                    return EvidenceSufficiencyState.SUFFICIENT, ConversationAction.ANSWER, f"High-confidence match with NHS Insect Bites & Stings (score: {matched_score:.4f})."
             elif "sprain" in evt:
                 # Musculoskeletal sprains are outside the active 14 NHS conditions
                 state.clarification_state = ClarificationState.UNSUPPORTED_TOPIC
@@ -608,16 +638,19 @@ class ConversationStateService:
 
         # Child fever routing
         if state.user_age_group == "child" and (state.symptom == "fever" or "fever" in (state.refined_retrieval_query or "")):
-            if top_source == "DOC-NHS-010" or any(e.parent_source_id == "DOC-NHS-010" for e in evidence[:3]):
+            matched_score = _matched_doc_score("DOC-NHS-010")
+            if matched_score is not None:
                 state.clarification_state = ClarificationState.RESOLVED
                 state.stopping_reason = "Sufficient grounding in NHS High Temperature in Children."
-                return EvidenceSufficiencyState.SUFFICIENT, ConversationAction.ANSWER, f"Match with NHS High Temperature in Children (score: {top_score:.4f})."
+                return EvidenceSufficiencyState.SUFFICIENT, ConversationAction.ANSWER, f"Match with NHS High Temperature in Children (score: {matched_score:.4f})."
 
         # Check chest pain match
-        if (state.body_location == "chest" or "chest" in (state.symptom or "")) and (top_source == "DOC-NHS-012" or any(e.parent_source_id == "DOC-NHS-012" for e in evidence[:3])):
-            state.clarification_state = ClarificationState.RESOLVED
-            state.stopping_reason = "Sufficient grounding in NHS Chest Pain."
-            return EvidenceSufficiencyState.SUFFICIENT, ConversationAction.ANSWER, f"Match with NHS Chest Pain (score: {top_score:.4f})."
+        if state.body_location == "chest" or "chest" in (state.symptom or ""):
+            matched_score = _matched_doc_score("DOC-NHS-012")
+            if matched_score is not None:
+                state.clarification_state = ClarificationState.RESOLVED
+                state.stopping_reason = "Sufficient grounding in NHS Chest Pain."
+                return EvidenceSufficiencyState.SUFFICIENT, ConversationAction.ANSWER, f"Match with NHS Chest Pain (score: {matched_score:.4f})."
 
         # General score threshold
         if top_score >= 0.65:

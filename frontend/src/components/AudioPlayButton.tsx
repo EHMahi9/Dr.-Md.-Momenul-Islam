@@ -49,7 +49,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
   const [engineLabel, setEngineLabel] = useState<string | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
 
-  const { text: cleanText, truncated } = useMemo(() => clipSpeakableText(text, 750), [text]);
+  const { text: cleanText, truncated } = useMemo(() => clipSpeakableText(text, 450), [text]);
   const hasText = cleanText.length > 0;
   const isBangla = hasBengaliScript(cleanText);
   const activeKey = `${tier}::${cadence}::${cleanText}`;
@@ -358,7 +358,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
                 : 'bg-white dark:bg-slate-900 text-stone-600 dark:text-slate-300 border-stone-200 dark:border-slate-700 hover:border-teal-400'
             }`}
           >
-            OpenVoice (~3s)
+            OpenVoice {isBangla ? '(বাংলা · ~5s)' : '(EN · ~5s)'}
           </button>
           {isBangla && (
             <button
@@ -376,7 +376,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
                   : 'bg-white dark:bg-slate-900 text-stone-600 dark:text-slate-300 border-stone-200 dark:border-slate-700 hover:border-teal-400'
               }`}
             >
-              IndicF5 Clone
+              IndicF5 (~60s)
             </button>
           )}
           <button

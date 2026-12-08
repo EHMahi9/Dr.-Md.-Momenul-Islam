@@ -17,7 +17,7 @@ import { EvidenceCard } from './EvidenceCard';
 import { CitationLink } from './CitationLink';
 import { AudioPlayButton } from './AudioPlayButton';
 import { OUTCOME_LABELS, UI_STRINGS, UiLang, resolveUiLang } from '../i18n';
-import { cadenceForTurn, fetchPrototypeAudioUrl } from '../services/voiceClient';
+import { cadenceForTurn, fetchPrototypeAudioUrl, hasBengaliScript } from '../services/voiceClient';
 
 interface ChatMessageItemProps {
   message: Message;
@@ -34,9 +34,51 @@ interface ChatMessageItemProps {
 function cleanDisplayGuidance(raw: string): string {
   return raw
     .replace(/^Grounded NHS guidance \(LLM generation disabled[^)]*\):\s*/i, '')
+    .replace(/^যাচাইকৃত এনএইচএস \(NHS England\) নির্দেশিকার বাংলা অনুবাদ[^:\n]*:\s*/i, '')
     .replace(/^LLM generation is disabled by research protocol\.\s*/i, '')
     .replace(/(\[\d+\]\s+[^\n(]+?)\s*\(DOC-NHS-\d+-[A-Z0-9-]+\):/g, '$1:')
     .trim();
+}
+
+function extractBanglaWarningsFromGuidance(guidance: string): string[] {
+  if (!guidance || !hasBengaliScript(guidance)) return [];
+  const warnings: string[] = [];
+  const seen = new Set<string>();
+  const markerRe = /(অবিলম্বে\s+জরুরি\s+পদক্ষেপ|৯৯৯\s*[-–—]?\s*(?:এ|তে)?\s*কল|জরুরি\s+পরামর্শ|১১১\s*[-–—]?\s*(?:এ|তে)?\s*কল)/;
+  const lines = guidance
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  let collecting = false;
+  const buffer: string[] = [];
+
+  const flush = () => {
+    if (buffer.length > 0) {
+      const text = buffer.join(' · ');
+      if (!seen.has(text)) {
+        seen.add(text);
+        warnings.push(text);
+      }
+      buffer.length = 0;
+    }
+    collecting = false;
+  };
+
+  for (const ln of lines) {
+    if (/^\[\d+\]\s+/.test(ln) || /^(তথ্য:|নিকটতম)/.test(ln)) {
+      flush();
+      continue;
+    }
+    if (markerRe.test(ln)) {
+      flush();
+      collecting = true;
+      buffer.push(ln);
+    } else if (collecting) {
+      buffer.push(ln);
+    }
+  }
+  flush();
+  return warnings.slice(0, 3);
 }
 
 function extractUrgentWarnings(evidence: RetrievedEvidenceChunk[]): string[] {
@@ -109,7 +151,10 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
   const [auditErr, setAuditErr] = useState<string | null>(null);
 
   const evidence = message.evidence || [];
-  const urgentWarnings = useMemo(() => extractUrgentWarnings(evidence), [evidence]);
+  const cleanedGuidanceText = cleanDisplayGuidance(message.generationResult?.answer || '');
+  const banglaWarnings = useMemo(() => extractBanglaWarningsFromGuidance(cleanedGuidanceText), [cleanedGuidanceText]);
+  const englishWarnings = useMemo(() => extractUrgentWarnings(evidence), [evidence]);
+  const urgentWarnings = banglaWarnings.length > 0 ? banglaWarnings : englishWarnings;
 
   if (isUser) {
     return (
@@ -407,10 +452,16 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
               </div>
             ) : hasGroundedAnswer ? (
               <div className="space-y-3">
-                {uiLang === 'bn' && (
+                {hasBengaliScript(cleanedGuidance) ? (
                   <p className="text-xs font-medium text-teal-800 dark:text-teal-300 bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200/60 dark:border-teal-900 rounded-lg px-2.5 py-1.5">
-                    {strings.englishVerbatimNotice}
+                    {strings.banglaTranslationNotice}
                   </p>
+                ) : (
+                  uiLang === 'bn' && (
+                    <p className="text-xs font-medium text-teal-800 dark:text-teal-300 bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200/60 dark:border-teal-900 rounded-lg px-2.5 py-1.5">
+                      {strings.englishVerbatimNotice}
+                    </p>
+                  )
                 )}
                 <div className="text-sm leading-relaxed text-stone-800 dark:text-slate-200 whitespace-pre-line">
                   {cleanedGuidance}

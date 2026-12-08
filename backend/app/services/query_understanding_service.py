@@ -65,15 +65,15 @@ UNSUPPORTED_CONDITION_PATTERNS = [
 
 # Emergency Red-Flag Patterns (English, Banglish, Native Bangla)
 _APOSTROPHE_TRANS = str.maketrans({"\u2019": "'", "\u2018": "'", "`": "'"})
-_NEG_SYMPTOM_ATOM = (
-    r"(?:any\s+|severe\s+|heavy\s+|acute\s+|sudden\s+)?"
+_NEG_SYMPTOM_ATOM_PLAIN = (
     r"(?:chest\s+pain|heart\s+attack|angina|shortness\s+of\s+breath|trouble\s+breathing|"
     r"difficulty\s+breathing|breathing\s+difficulty|bleeding|fainting|unconsciousness|"
     r"stroke|sepsis|meningitis|anaphylaxis|paralysis|rash)"
 )
+_NEG_SYMPTOM_ATOM = rf"(?:any\s+|severe\s+|heavy\s+|acute\s+|sudden\s+)?{_NEG_SYMPTOM_ATOM_PLAIN}"
 _NEGATED_RED_FLAG_RE = re.compile(
     rf"\b(?:do\s+not\s+have|don'?t\s+have|dont\s+have|didn'?t\s+have|no|not\s+having|without(?:\s+any)?|never\s+had|denies|denied)\s+"
-    rf"{_NEG_SYMPTOM_ATOM}(?:\s*(?:,|or|and|nor)\s*{_NEG_SYMPTOM_ATOM})*\b",
+    rf"{_NEG_SYMPTOM_ATOM}(?:\s*(?:,|or|nor)\s*(?:any\s+)?{_NEG_SYMPTOM_ATOM_PLAIN})*\b",
     re.IGNORECASE,
 )
 _BN_NEGATED_RED_FLAG_RE = re.compile(

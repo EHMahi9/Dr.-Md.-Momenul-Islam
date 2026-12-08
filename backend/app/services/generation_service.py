@@ -38,6 +38,7 @@ from app.services.extractive_formatter import (
     _extract_extractive_summary,
     _select_grounded_evidence,
     build_citations_from_evidence,
+    build_localized_extractive_summary,
 )
 from app.services.query_understanding_service import (
     is_pure_educational_query,
@@ -268,24 +269,41 @@ class GroundedGenerationService(BaseGenerationService):
 
         # Check if generation is enabled
         if not self.is_generation_enabled():
+            is_bn_localized = False
             if allow_generation:
                 selected_evidence = _select_grounded_evidence(evidence, max_chunks=2, min_score=0.35)
-                extractive_body = _extract_extractive_summary(selected_evidence) if selected_evidence else None
+                target_lang = "bn" if preferred_language == "bn" else "en"
+                extractive_body, is_bn_localized = (
+                    build_localized_extractive_summary(selected_evidence, preferred_language=target_lang)
+                    if selected_evidence
+                    else (None, False)
+                )
                 built_citations = build_citations_from_evidence(selected_evidence) if extractive_body else []
             else:
                 extractive_body = None
                 built_citations = []
 
             if extractive_body and built_citations:
-                answer_text = (
-                    f"Grounded NHS guidance (LLM generation disabled — verbatim verified excerpts):\n\n"
-                    f"{extractive_body}"
-                )
+                if is_bn_localized:
+                    answer_text = (
+                        "যাচাইকৃত এনএইচএস (NHS England) নির্দেশিকার বাংলা অনুবাদ (মূল ইংরেজি উদ্ধৃতি উৎস কার্ডে সংযুক্ত):\n\n"
+                        f"{extractive_body}"
+                    )
+                else:
+                    answer_text = (
+                        f"Grounded NHS guidance (LLM generation disabled — verbatim verified excerpts):\n\n"
+                        f"{extractive_body}"
+                    )
             else:
-                answer_text = (
-                    f"LLM generation is disabled by research protocol. "
-                    f"{policy_reason or 'No relevant clinical evidence is available in the active NHS knowledge base to ground an answer.'}"
-                )
+                if preferred_language == "bn":
+                    answer_text = (
+                        "বর্তমানে অনুমোদিত এনএইচএস (NHS) তথ্যভান্ডারে এই প্রশ্নের জন্য পর্যাপ্ত নির্ভরযোগ্য তথ্য পাওয়া যায়নি।"
+                    )
+                else:
+                    answer_text = (
+                        f"LLM generation is disabled by research protocol. "
+                        f"{policy_reason or 'No relevant clinical evidence is available in the active NHS knowledge base to ground an answer.'}"
+                    )
 
             return GenerationResult(
                 answer=answer_text,
@@ -431,6 +449,12 @@ class DeterministicVivaGenerationFixture(BaseGenerationService):
         preferred_language: str = "auto"
     ) -> Dict[str, Any]:
         res = self.generate_answer(query, evidence, preferred_language=preferred_language)
+        localized_lang: Optional[str] = None
+        if getattr(res, "citations", []):
+            if isinstance(res.answer, str) and res.answer.startswith("যাচাইকৃত এনএইচএস"):
+                localized_lang = "bn"
+            else:
+                localized_lang = "en"
         return {
             "generation_enabled": self.is_generation_enabled(),
             "status": "research_prototype",
@@ -438,7 +462,8 @@ class DeterministicVivaGenerationFixture(BaseGenerationService):
             "evidence_count": len(evidence),
             "top_source_title": evidence[0].source_title if evidence else "None",
             "disclaimer": res.disclaimer,
-            "generation_result": res
+            "generation_result": res,
+            "localized_language": localized_lang,
         }
 
     def generate_answer(

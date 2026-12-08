@@ -94,10 +94,15 @@ def _resolve_and_validate_secret(secret: Optional[str] = None) -> bytes:
     if "JWT_HMAC_SECRET" in os.environ:
         return _validate_secret_str(os.environ["JWT_HMAC_SECRET"], "JWT_HMAC_SECRET")
 
-    if is_production_environment():
+    env_val = os.environ.get("ENVIRONMENT", "").strip().lower()
+    allowed_dev_envs = ("development", "dev", "local", "test", "testing")
+    is_explicit_dev_or_pytest = env_val in allowed_dev_envs or (
+        not env_val and bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    )
+    if is_production_environment() or not is_explicit_dev_or_pytest:
         raise RuntimeError(
             "FATAL: VIVA_AUTH_SECRET or JWT_HMAC_SECRET must be configured with at least "
-            f"{MIN_AUTH_SECRET_BYTES} UTF-8 bytes in production mode."
+            f"{MIN_AUTH_SECRET_BYTES} UTF-8 bytes in production or unrecognized environments."
         )
 
     return _DEV_FALLBACK_AUTH_SECRET.encode("utf-8")

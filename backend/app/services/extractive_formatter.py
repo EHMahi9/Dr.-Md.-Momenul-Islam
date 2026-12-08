@@ -6,8 +6,11 @@ so both unversioned and `/api/v1/chat` endpoints produce clean, grounded, citati
 guidance in $0 evidence-only mode with zero LLM fabrication or silent warning truncation.
 """
 
+from functools import lru_cache
+import json
+from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.schemas.api_models import RetrievedEvidenceChunk
 from app.schemas.generation_models import CitationReference
@@ -20,6 +23,32 @@ _MODERATE_URGENCY_MARKER_RE = re.compile(
     r"\b(urgent\s+advice|call\s+111)\b",
     re.IGNORECASE,
 )
+_BN_HIGH_URGENCY_MARKER_RE = re.compile(
+    r"(অবিলম্বে\s+জরুরি\s+পদক্ষেপ|৯৯৯\s*[-–—]?\s*(?:এ|তে)?\s*কল|অ্যাম্বুলেন্স)",
+)
+_BN_MODERATE_URGENCY_MARKER_RE = re.compile(
+    r"(জরুরি\s+পরামর্শ|১১১\s*[-–—]?\s*(?:এ|তে)?\s*কল)",
+)
+_BN_TRANSLATIONS_PATH = Path(__file__).resolve().parent.parent / "data" / "nhs_bn_translations.json"
+
+
+@lru_cache(maxsize=1)
+def _load_nhs_bn_translations() -> Dict[str, Dict[str, str]]:
+    """Loads verified Bangla companion translations for the frozen NHS chunks."""
+    if not _BN_TRANSLATIONS_PATH.exists():
+        return {}
+    try:
+        with open(_BN_TRANSLATIONS_PATH, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            return {
+                str(k): v
+                for k, v in raw.items()
+                if isinstance(v, dict) and isinstance(v.get("text_bn"), str) and v["text_bn"].strip()
+            }
+    except Exception:
+        return {}
+    return {}
 
 
 def _select_grounded_evidence(
@@ -105,18 +134,66 @@ def _extract_extractive_summary(selected_evidence: List[RetrievedEvidenceChunk])
     return "\n\n".join(excerpts) if excerpts else None
 
 
+def build_localized_extractive_summary(
+    selected_evidence: List[RetrievedEvidenceChunk],
+    preferred_language: str = "en",
+) -> Tuple[Optional[str], bool]:
+    """
+    Constructs a strictly grounded evidence summary in Bangla (when requested and all selected
+    chunks have verified companion translations) or verbatim English, preserving safety checks.
+    Returns `(summary_text, used_bangla)`.
+    """
+    if not selected_evidence:
+        return None, False
+
+    if preferred_language == "bn":
+        bn_map = _load_nhs_bn_translations()
+        if bn_map:
+            bn_excerpts: List[str] = []
+            all_translated = True
+            for idx, chunk in enumerate(selected_evidence, start=1):
+                raw_text = (chunk.text or "").strip()
+                if not raw_text:
+                    continue
+                if _extract_context_preserving_snippet(raw_text) is None:
+                    return None, False
+                entry = bn_map.get(chunk.chunk_id)
+                if not entry or not entry.get("text_bn", "").strip():
+                    all_translated = False
+                    break
+                title_bn = (entry.get("title_bn") or chunk.source_title).strip()
+                text_bn = entry["text_bn"].strip()
+                bn_excerpts.append(f"[{idx}] {title_bn} ({chunk.chunk_id}):\n{text_bn}")
+            if all_translated and bn_excerpts:
+                return "\n\n".join(bn_excerpts), True
+
+    return _extract_extractive_summary(selected_evidence), False
+
+
 def _extract_grounded_warnings(
     selected_evidence: List[RetrievedEvidenceChunk],
+    preferred_language: str = "en",
 ) -> List[Dict[str, Any]]:
     """
     Extracts structured `warning_signs[]` strictly from explicit clinical escalation sections
-    present in the selected NHS passages, preserving conditional escalation wording verbatim.
+    present in the selected NHS passages, using Bangla companion translations when requested.
     """
     warning_signs: List[Dict[str, Any]] = []
     seen_desc = set()
+    bn_map = _load_nhs_bn_translations() if preferred_language == "bn" else {}
 
     for chunk in selected_evidence:
-        lines = [ln.strip() for ln in re.split(r"\n+", (chunk.text or "").strip()) if ln.strip()]
+        bn_entry = bn_map.get(chunk.chunk_id) if bn_map else None
+        if bn_entry and bn_entry.get("text_bn", "").strip():
+            lines = [ln.strip() for ln in re.split(r"\n+", bn_entry["text_bn"].strip()) if ln.strip()]
+            high_re = _BN_HIGH_URGENCY_MARKER_RE
+            mod_re = _BN_MODERATE_URGENCY_MARKER_RE
+            stop_prefixes = ("তথ্য:", "নিকটতম", "দ্রষ্টব্য:")
+        else:
+            lines = [ln.strip() for ln in re.split(r"\n+", (chunk.text or "").strip()) if ln.strip()]
+            high_re = _HIGH_URGENCY_MARKER_RE
+            mod_re = _MODERATE_URGENCY_MARKER_RE
+            stop_prefixes = ("Find your nearest", "Information:", "Do not drive")
 
         active_heading: Optional[str] = None
         section_items: List[str] = []
@@ -132,11 +209,11 @@ def _extract_grounded_warnings(
             section_items = []
 
         for ln in lines:
-            if _HIGH_URGENCY_MARKER_RE.search(ln) or _MODERATE_URGENCY_MARKER_RE.search(ln):
+            if high_re.search(ln) or mod_re.search(ln):
                 _flush_section()
                 active_heading = ln
             elif active_heading is not None:
-                if ln.startswith(("Find your nearest", "Information:", "Do not drive")):
+                if ln.startswith(stop_prefixes):
                     _flush_section()
                 else:
                     section_items.append(ln)

@@ -82,12 +82,14 @@ router = APIRouter()
 
 RETRIEVAL_MAX_WORKERS = 2
 RETRIEVAL_MAX_INFLIGHT = 4  # 2 executing + at most 2 queued waiters
+RETRIEVAL_PER_IP_MAX_INFLIGHT = 2
 RETRIEVAL_TIMEOUT_SEC = 75.0
 RETRIEVAL_DRAIN_TIMEOUT_SEC = 80.0
 
 _executor_lock = threading.Lock()
 _retrieval_executor: Optional[ThreadPoolExecutor] = None
 _retrieval_slots: Optional[threading.BoundedSemaphore] = None
+_ip_inflight_counts: dict[str, int] = {}
 _active_cf_futures: set[concurrent.futures.Future] = set()
 _accepting_retrieval: bool = True
 _drain_incomplete: bool = False
@@ -189,6 +191,7 @@ async def run_bounded_retrieval(
     *,
     top_k: int = 5,
     timeout_sec: float = RETRIEVAL_TIMEOUT_SEC,
+    client_ip: Optional[str] = None,
 ):
     """
     Executes synchronous CPU-bound retrieval inside the bounded worker pool without blocking the
@@ -210,6 +213,18 @@ async def run_bounded_retrieval(
             )
             _retrieval_slots = threading.BoundedSemaphore(RETRIEVAL_MAX_INFLIGHT)
 
+        if client_ip:
+            cur_ip_inflight = _ip_inflight_counts.get(client_ip, 0)
+            if cur_ip_inflight >= RETRIEVAL_PER_IP_MAX_INFLIGHT:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail={
+                        "error": "PER_CLIENT_CONCURRENCY_EXCEEDED",
+                        "message": "Too many concurrent requests from your IP address; please wait for the current response.",
+                    },
+                    headers={"Retry-After": "3"},
+                )
+
         executor = _retrieval_executor
         slots = _retrieval_slots
         if not slots.acquire(blocking=False):
@@ -221,6 +236,8 @@ async def run_bounded_retrieval(
                 },
                 headers={"Retry-After": "5"},
             )
+        if client_ip:
+            _ip_inflight_counts[client_ip] = _ip_inflight_counts.get(client_ip, 0) + 1
 
         released = False
         release_lock = threading.Lock()
@@ -239,6 +256,12 @@ async def run_bounded_retrieval(
             with _executor_lock:
                 if done_fut is not None:
                     _active_cf_futures.discard(done_fut)
+                if client_ip:
+                    rem = _ip_inflight_counts.get(client_ip, 0) - 1
+                    if rem <= 0:
+                        _ip_inflight_counts.pop(client_ip, None)
+                    else:
+                        _ip_inflight_counts[client_ip] = rem
             slots.release()
 
         try:
@@ -475,6 +498,7 @@ def analyze_query_endpoint(
 @router.post("/retrieve", response_model=RetrievalResponse, tags=["Retrieval"])
 async def retrieve_evidence(
     req: RetrievalRequest,
+    request: Request = None,
     retrieval_service: BaseRetrievalService = Depends(get_retrieval_service),
     qu_service: QueryUnderstandingService = Depends(get_query_understanding_service)
 ):
@@ -492,9 +516,10 @@ async def retrieve_evidence(
             detail="Query text exceeds maximum limit of 1000 characters."
         )
         
+    client_ip = request.client.host if request is not None and request.client else None
     try:
         norm_query, evidence = await run_bounded_retrieval(
-            retrieval_service, clean_query, top_k=req.top_k or 5
+            retrieval_service, clean_query, top_k=req.top_k or 5, client_ip=client_ip
         )
         outcome_state, confidence_assessment = classify_retrieval_outcome(clean_query, evidence)
         metadata = build_retrieval_metadata(retrieval_service)
@@ -793,19 +818,45 @@ async def chat_endpoint(
         
         metadata = None
 
+        client_ip = request.client.host if request.client else None
+
         # Check if this is a follow-up clarification turn (turn_count > 1)
         if context_state.turn_count > 1 and req.context_state is not None:
             retrieval_service = _resolve_chat_retrieval_service(request)
             metadata = build_retrieval_metadata(retrieval_service)
             # Build Refined Query Representation from accumulated context
             refined_query = conv_service.build_refined_query(context_state)
-            norm_query, evidence = await run_bounded_retrieval(retrieval_service, refined_query, top_k=5)
+            norm_query, evidence = await run_bounded_retrieval(
+                retrieval_service, refined_query, top_k=5, client_ip=client_ip
+            )
             outcome_state, confidence_assessment = classify_retrieval_outcome(refined_query, evidence)
             
             # Evaluate Evidence Sufficiency on Refined Retrieval
             suff_state, next_act, reason = conv_service.evaluate_evidence_sufficiency(evidence, context_state)
             
             if next_act == ConversationAction.ANSWER:
+                # Promote matched clarified doc chunks cleanly so primary evidence reflects resolved slot
+                target_doc_id = None
+                evt = context_state.precipitating_event or ""
+                if "cut" in evt:
+                    target_doc_id = "DOC-NHS-006"
+                elif "thermal" in evt or "burn" in evt:
+                    target_doc_id = "DOC-NHS-005"
+                elif "insect" in evt:
+                    target_doc_id = "DOC-NHS-011"
+                elif context_state.user_age_group == "child" and (
+                    context_state.symptom == "fever" or "fever" in (context_state.refined_retrieval_query or "")
+                ):
+                    target_doc_id = "DOC-NHS-010"
+                elif context_state.body_location == "chest" or "chest" in (context_state.symptom or ""):
+                    target_doc_id = "DOC-NHS-012"
+                if target_doc_id and evidence:
+                    preferred_chunks = [c for c in evidence if c.parent_source_id == target_doc_id and c.rerank_score >= 0.35]
+                    other_chunks = [c for c in evidence if c not in preferred_chunks]
+                    if preferred_chunks:
+                        evidence = preferred_chunks + other_chunks
+                        for rank_i, c in enumerate(evidence, start=1):
+                            c.rank = rank_i
                 next_action = ConversationAction.ANSWER
                 clar_state = ClarificationState.RESOLVED
                 policy = "SHOW_GROUNDING_CARDS"
@@ -855,10 +906,15 @@ async def chat_endpoint(
             else:
                 retrieval_service = _resolve_chat_retrieval_service(request)
                 metadata = build_retrieval_metadata(retrieval_service)
-                norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_msg, top_k=5)
+                norm_query, evidence = await run_bounded_retrieval(
+                    retrieval_service, clean_msg, top_k=5, client_ip=client_ip
+                )
                 outcome_state, confidence_assessment = classify_retrieval_outcome(clean_msg, evidence)
 
-                if evidence:
+                if evidence and outcome_state in (
+                    RetrievalOutcomeState.SUPPORTED_RETRIEVAL,
+                    RetrievalOutcomeState.LOW_CONFIDENCE_RETRIEVAL,
+                ):
                     next_action = ConversationAction.ANSWER
                     clar_state = ClarificationState.NOT_NEEDED
                     policy = "SHOW_GROUNDING_CARDS"
@@ -867,8 +923,28 @@ async def chat_endpoint(
                     clar_state = ClarificationState.NOT_NEEDED
                     policy = "SUPPRESS_UNRELATED_CARDS_SHOW_ABSTENTION"
 
-        gen_result = generation_service.generate_response(clean_msg, evidence, preferred_language=pref_lang)
-        actual_response_lang = qu_result.resolved_response_language
+        gen_result = generation_service.generate_response(
+            clean_msg,
+            evidence,
+            preferred_language=qu_result.resolved_response_language,
+        )
+        gen_result_obj = gen_result.get("generation_result")
+        has_grounded_citations = bool(getattr(gen_result_obj, "citations", []))
+        if (
+            next_action == ConversationAction.ANSWER
+            and not generation_service.is_generation_enabled()
+            and not has_grounded_citations
+        ):
+            next_action = ConversationAction.ABSTAIN
+            policy = "SUPPRESS_UNRELATED_CARDS_SHOW_ABSTENTION"
+
+        if next_action == ConversationAction.ANSWER and has_grounded_citations:
+            actual_response_lang = (
+                gen_result.get("localized_language")
+                or qu_result.resolved_response_language
+            )
+        else:
+            actual_response_lang = qu_result.resolved_response_language
         
         context_state.next_action = next_action
         context_state.clarification_state = clar_state

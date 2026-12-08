@@ -82,9 +82,13 @@ export function stopAllVoiceAudio(): void {
 
 export function clipSpeakableText(
   raw: string,
-  maxChars: number = 750
+  maxChars: number = 450
 ): { text: string; truncated: boolean } {
-  const clean = raw.replace(/\s+/g, ' ').trim();
+  const clean = raw
+    .replace(/\(DOC-NHS-[A-Z0-9-]+\)/gi, '')
+    .replace(/\[\d+\]\s*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!clean) return { text: '', truncated: false };
   if (clean.length <= maxChars) return { text: clean, truncated: false };
 

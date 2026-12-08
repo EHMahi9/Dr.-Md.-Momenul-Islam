@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict
 import hashlib
 import threading
+import time
 from typing import List, Dict, Any, Tuple, Optional
 import json
 import os
@@ -382,8 +383,9 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
             pass
 
         self._retrieve_cache_lock = threading.Lock()
-        self._retrieve_cache: "OrderedDict[Tuple[str, int], Tuple[str, List[RetrievedEvidenceChunk]]]" = OrderedDict()
+        self._retrieve_cache: "OrderedDict[str, Tuple[float, str, List[RetrievedEvidenceChunk]]]" = OrderedDict()
         self._retrieve_cache_maxsize = 256
+        self._retrieve_cache_ttl_seconds = 300.0
 
         if (SentenceTransformer is None or CrossEncoder is None) and is_production_environment():
             raise RuntimeError(
@@ -468,13 +470,16 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
         return self.manifest_sha256
         
     def retrieve(self, query: str, top_k: int = 5) -> Tuple[str, List[RetrievedEvidenceChunk]]:
-        cache_key = (query, int(top_k))
+        cache_key = hashlib.sha256(f"{int(top_k)}:{query}".encode("utf-8")).hexdigest()
+        now = time.monotonic()
         with self._retrieve_cache_lock:
             cached = self._retrieve_cache.get(cache_key)
             if cached is not None:
-                self._retrieve_cache.move_to_end(cache_key)
-                cached_norm, cached_chunks = cached
-                return cached_norm, [c.model_copy(deep=True) for c in cached_chunks]
+                cached_ts, cached_norm, cached_chunks = cached
+                if now - cached_ts <= self._retrieve_cache_ttl_seconds:
+                    self._retrieve_cache.move_to_end(cache_key)
+                    return cached_norm, [c.model_copy(deep=True) for c in cached_chunks]
+                self._retrieve_cache.pop(cache_key, None)
 
         # Step 1: Normalization (Promoted Candidate B)
         norm_query = normalize_candidate_b(query)
@@ -544,7 +549,7 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
             ))
 
         with self._retrieve_cache_lock:
-            self._retrieve_cache[cache_key] = (norm_query, [c.model_copy(deep=True) for c in evidence_list])
+            self._retrieve_cache[cache_key] = (time.monotonic(), norm_query, [c.model_copy(deep=True) for c in evidence_list])
             self._retrieve_cache.move_to_end(cache_key)
             while len(self._retrieve_cache) > self._retrieve_cache_maxsize:
                 self._retrieve_cache.popitem(last=False)

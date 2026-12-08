@@ -7,7 +7,6 @@ interface ChatInputProps {
   isLoading: boolean;
   uiLang: UiLang;
   responseLang: 'auto' | 'bn' | 'en';
-  onResponseLangChange: (lang: 'auto' | 'bn' | 'en') => void;
   voiceEnabled: boolean;
   onToggleVoiceEnabled: () => void;
 }
@@ -30,7 +29,6 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   isLoading,
   uiLang,
   responseLang,
-  onResponseLangChange,
   voiceEnabled,
   onToggleVoiceEnabled,
 }) => {
@@ -132,28 +130,6 @@ export const ChatInput: React.FC<ChatInputProps> = ({
 
           <div className="flex items-center justify-between gap-2 pt-1 border-t border-stone-100 dark:border-slate-800">
             <div className="flex items-center gap-1.5 flex-wrap">
-              <div
-                role="group"
-                aria-label="Response language"
-                className="inline-flex items-center bg-stone-100 dark:bg-slate-800 p-0.5 rounded-lg border border-stone-200/80 dark:border-slate-700 text-[11px]"
-              >
-                {(['auto', 'bn', 'en'] as const).map((langOpt) => (
-                  <button
-                    key={langOpt}
-                    type="button"
-                    onClick={() => onResponseLangChange(langOpt)}
-                    aria-pressed={responseLang === langOpt}
-                    className={`px-2 py-0.5 rounded-md font-medium transition-colors cursor-pointer ${
-                      responseLang === langOpt
-                        ? 'bg-white dark:bg-slate-900 text-teal-800 dark:text-teal-200 shadow-sm'
-                        : 'text-stone-500 dark:text-slate-400 hover:text-stone-800 dark:hover:text-white'
-                    }`}
-                  >
-                    {langOpt === 'auto' ? (uiLang === 'bn' ? 'স্বয়ংক্রিয়' : 'Auto') : langOpt === 'bn' ? 'বাংলা' : 'EN'}
-                  </button>
-                ))}
-              </div>
-
               <button
                 type="button"
                 onClick={onToggleVoiceEnabled}

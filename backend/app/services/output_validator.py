@@ -721,10 +721,19 @@ class OutputValidator:
     ]
 
     def __init__(self, authoritative_manifest_chunk_ids: Optional[Set[str]] = None):
-        if authoritative_manifest_chunk_ids is not None:
-            self.authoritative_manifest_chunk_ids = frozenset(authoritative_manifest_chunk_ids)
-        else:
-            self.authoritative_manifest_chunk_ids = frozenset(get_authoritative_manifest_chunk_ids(corpus="combined"))
+        self._authoritative_manifest_chunk_ids: Optional[frozenset[str]] = (
+            frozenset(authoritative_manifest_chunk_ids)
+            if authoritative_manifest_chunk_ids is not None
+            else None
+        )
+
+    @property
+    def authoritative_manifest_chunk_ids(self) -> frozenset[str]:
+        if self._authoritative_manifest_chunk_ids is None:
+            self._authoritative_manifest_chunk_ids = frozenset(
+                get_authoritative_manifest_chunk_ids(corpus="combined")
+            )
+        return self._authoritative_manifest_chunk_ids
 
     def extract_citation_indices(self, text: str) -> List[int]:
         matches = self.CITATION_PATTERN.findall(text)

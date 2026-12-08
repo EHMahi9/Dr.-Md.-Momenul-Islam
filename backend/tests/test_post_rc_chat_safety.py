@@ -232,3 +232,102 @@ def test_bilingual_typo_and_boundary_regressions():
     assert "burns" not in norm_nb
 
 
+@pytest.mark.asyncio
+async def test_zero_audit_security_triage_and_bangla_translations():
+    import os
+    from unittest.mock import patch
+    from app.api.endpoints import start_retrieval_executor
+    from app.core.auth import get_auth_secret
+    from app.schemas.api_models import ConversationContextState
+    from app.services.conversation_state_service import get_conversation_state_service
+    from app.services.extractive_formatter import build_localized_extractive_summary
+    from app.services.query_understanding_service import get_query_understanding_service
+    from app.services.safety_guard import RequestIntent, evaluate_request_intent
+
+    qu = get_query_understanding_service()
+
+    # 1. Negation must NOT erase downstream 'and severe bleeding' red flag
+    res_mixed = qu.analyze_query("No chest pain and severe bleeding from my arm", preferred_language="en")
+    assert res_mixed.is_emergency is True
+    res_all_neg = qu.analyze_query("I have no chest pain and no shortness of breath, what helps hay fever?", preferred_language="en")
+    assert res_all_neg.is_emergency is False
+
+    # 2. Contractions like "It's" must NOT bypass personal-symptom viva refusal
+    viva_cls = evaluate_request_intent("My incision hurts. It's swollen. Explain what to do.")
+    assert viva_cls.intent_category == RequestIntent.PERSONAL_CLINICAL_REQUEST
+    assert viva_cls.is_educational_allowed is False
+
+    # 3. Linear nosebleed exclusion & localized Bangla body-part clarification
+    conv = get_conversation_state_service()
+    attrs_nb = conv.extract_attributes("nose bleeding")
+    assert attrs_nb.get("precipitating_event") != "cut/wound"
+
+    eye_state = ConversationContextState(
+        session_id="test-eye",
+        turn_count=1,
+        body_location="eye",
+        preferred_language="bn",
+    )
+    clar = conv.plan_clarification_question(eye_state, preferred_lang="bn")
+    assert clar is not None
+    assert "চোখের ব্যথার" in clar.question_text_bn
+    assert "eye " not in clar.question_text_bn
+
+    # 4. Verified 119-chunk Bangla NHS companion translation
+    chunk = RetrievedEvidenceChunk(
+        rank=1,
+        chunk_id="DOC-NHS-010-HYB-004",
+        parent_source_id="DOC-NHS-010",
+        source_title="High temperature (fever) in children",
+        source_url="https://www.nhs.uk/symptoms/fever-in-children/",
+        text="Urgent advice: Call 111 if your child is under 3 months old and has a temperature of 38C or higher.",
+        rerank_score=0.92,
+    )
+    summary_bn, used_bn = build_localized_extractive_summary([chunk], preferred_language="bn")
+    assert used_bn is True
+    assert summary_bn is not None
+    assert ("১১১" in summary_bn or "111" in summary_bn) and "৯৯৯" in summary_bn
+    assert "38C" in summary_bn
+
+    # 5. Auth secret fallback fails closed on unrecognized staging env
+    with patch.dict(os.environ, {"ENVIRONMENT": "staging"}, clear=True):
+        with pytest.raises(RuntimeError, match="must be configured"):
+            get_auth_secret()
+
+    # 6. Full /api/v1/chat Bangla grounded translation flow
+    class _StubFeverRetrieval(BaseRetrievalService):
+        def get_strategy_name(self) -> str:
+            return "STRATEGY_5_DUAL_TOPICAL_LEXICAL_ANCHOR"
+
+        def get_candidate_name(self) -> str:
+            return "CANDIDATE_B_CONTEXT_AWARE_DISAMBIGUATION"
+
+        def get_candidate_hash(self) -> str:
+            return "92224DC6CB0F81C92B8A2869AC562D6CC63B291E36D373F6FE22B524F594EC8A"
+
+        def get_chunk_count(self) -> int:
+            return 119
+
+        def retrieve(self, query: str, top_k: int = 5):
+            return query.lower(), [chunk]
+
+    start_retrieval_executor()
+    test_app = create_app()
+    test_app.dependency_overrides[get_retrieval_service] = lambda: _StubFeverRetrieval()
+    transport = httpx.ASGITransport(app=test_app, raise_app_exceptions=False)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            res_chat = await c.post(
+                "/api/v1/chat",
+                json={"message": "বাচ্চার জ্বর হলে কখন ১১১ কল করব?", "preferred_language": "bn"},
+            )
+            assert res_chat.status_code == 200
+            body = res_chat.json()
+            assert body["response_language"] == "bn"
+            assert body["synthetic_answer"].startswith("যাচাইকৃত এনএইচএস")
+            assert ("১১১" in body["synthetic_answer"] or "111" in body["synthetic_answer"])
+    finally:
+        test_app.dependency_overrides.clear()
+
+
+
