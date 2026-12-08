@@ -63,6 +63,37 @@ UNSUPPORTED_CONDITION_PATTERNS = [
     (rf"\b(fracture|frac\s*ture|harbhanga|bhanga\s*har|bone\s*broken)\b|{_bn('হাড়\\s*ভাঙা|হাড়\\s*ভাঙা|হাড়\\s*ভে[ঙং]গে|ফ্র্যাকচার')}", "Bone Fracture", "হাড় ভাঙা"),
 ]
 
+# Non-clinical hospital directory, phone number, helpline, address, or appointment lookups
+DIRECTORY_HELPLINE_PATTERNS = [
+    rf"\b(?:help\s*line|helpline|hotline|call\s*center|customer\s*care|telemedicine\s*number)\b|{_bn('হেল্পলাইন|হটলাইন')}",
+    r"\b(?:phone|mobile|cell|telephone|contact|ambulance|emergency|hospital|clinic|medical|doctor)\s*(?:er\s*)?(?:phone\s*|mobile\s*|contact\s*)?(?:number|numbers|numbar|namber|no\.?)\b",
+    r"\b(?:hospital|clinic|medical|doctor)\s*(?:er\s*)?(?:address|location|kothay|appointment|serial|booking|timing)\b",
+    rf"(?:{_bn('হাসপাতাল|হাসপাতালের|হসপিটাল|ক্লিনিক|মেডিকেল|অ্যাম্বুলেন্স|ডাক্তার|ডাক্তারের')}).*(?:{_bn('নাম্বার|নম্বর|ফোন|মোবাইল|ঠিকানা|লোকেশন|কোথায়|অ্যাপয়েন্টমেন্ট|সিরিয়াল')})",
+]
+
+# Pure conversational greetings / small talk / identity / thanks (only when no clinical symptom cue is present)
+CONVERSATIONAL_GREETING_RE = re.compile(
+    rf"(?:^\s*(?:hello+|helo+|hlo|hi+|hii+|hey+|heyy+|yo+|ok(?:ay)?|thanks?|thank\s*you|thx|ty|"
+    rf"good\s*(?:morning|afternoon|evening|night)|how\s+are\s+you|who\s+are\s+you|what\s+are\s+you|"
+    rf"what\s+can\s+you\s+do|help\s*(?:me)?|ass?alam[u\s]*alaikum|assalamualaikum|salam|walaikum|"
+    rf"nomoshkar|namaskar|kemon\s*ach(?:o|en)|valo\s*ach(?:o|en)|dhonnobad|bye|goodbye)"
+    rf"(?:[\s,!?.]+(?:doctor|dr\.?|sir|madam|bro|vai|bhai|apu|friend|how\s+are\s+you|what\s+can\s+you\s+do))?[\s!.,?]*$|"
+    rf"^\s*(?:{_bn('হ্যালো|হেলো|হাই|সালাম|আসসালামু\\s*আলাইকুম|নমস্কার|কেমন\\s*(?:আছেন|আছো|আছ)|ভালো\\s*আছেন|আপনি\\s*কে|কিভাবে\\s*সাহায্য\\s*করবেন|ধন্যবাদ|শুভেচ্ছা|বিদায়|ঠিক\\s*আছে|আচ্ছা')})[\s!.,?।]*$)",
+    re.IGNORECASE,
+)
+
+# Guard against misclassifying real clinical / symptom questions containing greetings or 'hospital'
+_CLINICAL_CUE_RE = re.compile(
+    rf"\b(?:pain|ache|aching|fever|fevr|temp(?:erature)?|burn|scald|cut|bleed(?:ing)?|blood|cough|breath(?:e|ing)?|"
+    rf"wheez(?:e|ing)?|rash|blister|sting|bite|vomit(?:ing)?|diarrh?[eo]+a|dehydrat(?:ed|ion)|headache|migraine|"
+    rf"heartburn|reflux|stroke|sepsis|meningitis|anaphylaxis|nosebleed|hay\s*fever|allergy|swollen|swelling|"
+    rf"dizzy|faint(?:ed|ing)?|unconscious|chok(?:e|ing)|inhaler|reliever|spacer|medicine|pill|tablet|dose|"
+    rf"symptom|symptoms|first\s*aid|injury|sprain|wound|chest|throat|stomach|head|eye|ear|nose|"
+    rf"betha|byatha|batha|jor|jwor|rokto|rokt|rkt|kete|pure|shash|sas|fola|kamor|kashi|chulkani|oshudh)\b|"
+    rf"(?:{_bn('ব্যথা|ব্যাথা|জ্বর|রক্ত|রক্তপাত|কাটা|কেটে|পোড়া|পুড়ে|শ্বাস|শ্বাসকষ্ট|ফোলা|কামড়|বমি|ডায়রিয়া|পায়খানা|মাথাব্যথা|ওষুধ|চিকিৎসা|লক্ষণ|উপসর্গ|হাঁপানি|অ্যাজমা|অ্যালার্জি')})",
+    re.IGNORECASE,
+)
+
 # Emergency Red-Flag Patterns (English, Banglish, Native Bangla)
 _APOSTROPHE_TRANS = str.maketrans({"\u2019": "'", "\u2018": "'", "`": "'"})
 _NEG_SYMPTOM_ATOM_PLAIN = (
@@ -180,7 +211,8 @@ def detect_query_language(text: str) -> str:
         return "bn"
 
     banglish_markers = [
-        r'\b(amar|tumi|apni|korbo|lagche|hocche|hocce|hoise|hoitese|kivabe|kibhabe|kotokhon|oshudh|khabo|pani|rokt|rokto|rkt|rkto|betha|byatha|byata|batha|shash|sas|shas|shashnite\w*|matha|mathabetha|baccha|bacchar|baccar|shishur|jor|jwor|poka|pokar|moumachi|buk|buke|bukey|bukebetha|bukbyatha|haat|hat|haatkete|hatbyatha|ketegese|puregese|pa|paye|chock|chokh|chokhe|chokhebetha|cok|nak|theke|porch[eh]|porse|gola|golabyata|khushkhush|lobonpani|diye|kora|jay|kane|kanebetha|paykhana|paykana|patlapaykana|shokal|mochke|moske|kamor|kamr|churi|valo|valolagtese|diabitis|daat|harbhanga|jondis|nai|nei)\b'
+        r'\b(amar|tumi|apni|korbo|lagche|hocche|hocce|hoise|hoitese|kivabe|kibhabe|kotokhon|oshudh|khabo|pani|rokt|rokto|rkt|rkto|betha|byatha|byata|batha|shash|sas|shas|shashnite\w*|matha|mathabetha|baccha|bacchar|baccar|shishur|jor|jwor|poka|pokar|moumachi|buk|buke|bukey|bukebetha|bukbyatha|haat|hat|haatkete|hatbyatha|ketegese|puregese|pa|paye|chock|chokh|chokhe|chokhebetha|cok|nak|theke|porch[eh]|porse|gola|golabyata|khushkhush|lobonpani|diye|kora|jay|kane|kanebetha|paykhana|paykana|patlapaykana|shokal|mochke|moske|kamor|kamr|churi|valo|valolagtese|diabitis|daat|harbhanga|jondis|nai|nei|assalamu|assalamualaikum|alaikum|salam|nomoshkar|kemon|achen|dhonnobad|shukriya|namber|numbar|thikana|tikana|kothay|haspatal)\b',
+        r'\ber\b(?=\s+(?:help\s*line|helpline|hotline|number|namber|numbar|phone|address|thikana))',
     ]
     t_lower = text.lower()
     for m in banglish_markers:
@@ -300,6 +332,80 @@ class QueryUnderstandingService:
             if re.search(pattern, q_lower, re.IGNORECASE) or re.search(pattern, q_clean, re.IGNORECASE):
                 is_specific_first_aid = True
                 break
+
+        has_clinical_signal = (
+            is_specific_first_aid
+            or any(re.search(p, q_lower, re.IGNORECASE) or re.search(p, q_clean, re.IGNORECASE) for p, _ in UNDERSPECIFIED_PATTERNS)
+            or bool(_CLINICAL_CUE_RE.search(q_clean))
+        )
+
+        # 3b. Intercept non-clinical hospital directory / helpline / phone / address lookups
+        if not is_specific_first_aid and not _CLINICAL_CUE_RE.search(q_clean):
+            for pattern in DIRECTORY_HELPLINE_PATTERNS:
+                if re.search(pattern, q_lower, re.IGNORECASE) or re.search(pattern, q_clean, re.IGNORECASE):
+                    clarification = ClarificationQuestion(
+                        field_to_clarify="non_clinical_directory",
+                        question_text_en=(
+                            "This assistant only provides general NHS first-aid information across 14 approved clinical topics and "
+                            "cannot look up hospital phone numbers, local helplines, addresses, or appointments. "
+                            "In an emergency, call your local emergency service directly (999 in Bangladesh/UK, 112 in EU, or 911 in the US)."
+                        ),
+                        question_text_bn=(
+                            "এই সহায়কটি কেবল অনুমোদিত ১৪টি এনএইচএস প্রাথমিক চিকিৎসা বিষয়ের সাধারণ তথ্য দেয়; "
+                            "কোনো হাসপাতালের ফোন নম্বর, স্থানীয় হেল্পলাইন, ঠিকানা বা অ্যাপয়েন্টমেন্টের তথ্য এখানে সংরক্ষিত নেই। "
+                            "জরুরি অবস্থায় সরাসরি স্থানীয় জরুরি নম্বরে (বাংলাদেশ ও যুক্তরাজ্যে ৯৯৯) কল করুন অথবা নিকটস্থ হাসপাতালে যোগাযোগ করুন।"
+                        ),
+                        options=(
+                            ["অন্তর্ভুক্ত বিষয়গুলো দেখুন", "অন্য একটি প্রাথমিক প্রশ্ন করুন"]
+                            if resolved_resp_lang == "bn"
+                            else ["View covered conditions", "Ask another first-aid question"]
+                        ),
+                    )
+                    return QueryUnderstandingResult(
+                        query_raw=q_clean,
+                        detected_language=detected_lang,
+                        resolved_response_language=resolved_resp_lang,
+                        intent_category=QueryIntentCategory.UNSUPPORTED_ACTIVE_CORPUS,
+                        sufficiency_state=EvidenceSufficiencyState.UNSUPPORTED,
+                        extracted_symptoms=[],
+                        is_emergency=False,
+                        clarification_question=clarification,
+                        evidence_presentation_policy="SUPPRESS_UNRELATED_CARDS_SHOW_ABSTENTION",
+                        explanation="Non-clinical hospital directory / helpline lookup intercepted before retrieval."
+                    )
+
+        # 3c. Intercept pure conversational greetings / small talk / thanks (never compound symptom messages)
+        if not has_clinical_signal and CONVERSATIONAL_GREETING_RE.match(q_clean):
+            clarification = ClarificationQuestion(
+                field_to_clarify="conversational_greeting",
+                question_text_en=(
+                    "Hello! I provide evidence-grounded NHS first-aid guidance across 14 topics (including burns, cuts, "
+                    "fever in children, nosebleeds, asthma, headaches, and emergency red flags). "
+                    "Please describe a first-aid question or symptom in English, বাংলা, or Banglish."
+                ),
+                question_text_bn=(
+                    "স্বাগতম! আমি অনুমোদিত ১৪টি এনএইচএস প্রাথমিক চিকিৎসা বিষয় (যেমন—পোড়া, কাটাছেঁড়া, শিশুদের জ্বর, "
+                    "নাক দিয়ে রক্ত পড়া, হাঁপানি, মাথাব্যথা ও জরুরি সতর্কতা) সম্পর্কে নির্ভরযোগ্য তথ্য দিতে পারি। "
+                    "বাংলা, Banglish অথবা ইংরেজিতে আপনার প্রাথমিক চিকিৎসার প্রশ্নটি লিখুন।"
+                ),
+                options=(
+                    ["অন্তর্ভুক্ত বিষয়গুলো দেখুন", "অন্য একটি প্রাথমিক প্রশ্ন করুন"]
+                    if resolved_resp_lang == "bn"
+                    else ["View covered conditions", "Ask another first-aid question"]
+                ),
+            )
+            return QueryUnderstandingResult(
+                query_raw=q_clean,
+                detected_language=detected_lang,
+                resolved_response_language=resolved_resp_lang,
+                intent_category=QueryIntentCategory.UNSUPPORTED_ACTIVE_CORPUS,
+                sufficiency_state=EvidenceSufficiencyState.UNSUPPORTED,
+                extracted_symptoms=[],
+                is_emergency=False,
+                clarification_question=clarification,
+                evidence_presentation_policy="SUPPRESS_UNRELATED_CARDS_SHOW_ABSTENTION",
+                explanation="Pure conversational greeting/identity input handled cleanly without retrieval."
+            )
 
         # 4. Check for Underspecified / Vague Queries (e.g., 'amar paye betha')
         if not is_specific_first_aid:

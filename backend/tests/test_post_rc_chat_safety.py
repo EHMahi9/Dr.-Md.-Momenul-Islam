@@ -330,4 +330,59 @@ async def test_zero_audit_security_triage_and_bangla_translations():
         test_app.dependency_overrides.clear()
 
 
+@pytest.mark.asyncio
+async def test_greeting_and_directory_vs_clinical_queries():
+    from app.api.endpoints import start_retrieval_executor
+    from app.schemas.api_models import QueryIntentCategory
+    from app.services.query_understanding_service import get_query_understanding_service
+
+    qu = get_query_understanding_service()
+
+    # 1. Pure greetings / small talk / thanks must intercept before retrieval without clinical cues
+    for g in ("hello", "hey", "hi!", "assalamu alaikum", "হ্যালো", "কেমন আছেন?", "thank you", "who are you?"):
+        res = qu.analyze_query(g, preferred_language="auto")
+        assert res.intent_category == QueryIntentCategory.UNSUPPORTED_ACTIVE_CORPUS, g
+        assert res.clarification_question is not None
+        assert res.clarification_question.field_to_clarify == "conversational_greeting"
+
+    # 2. Hospital directory / helpline / phone number queries must intercept before retrieval
+    for d in (
+        "bangladesh hospital er help line number",
+        "dhaka medical phone number",
+        "ambulance number ki",
+        "হাসপাতালের ফোন নাম্বার দিন",
+        "জরুরি হেল্পলাইন নম্বর",
+    ):
+        res = qu.analyze_query(d, preferred_language="auto")
+        assert res.intent_category == QueryIntentCategory.UNSUPPORTED_ACTIVE_CORPUS, d
+        assert res.clarification_question is not None
+        assert res.clarification_question.field_to_clarify == "non_clinical_directory"
+
+    # 3. Compound greetings + symptoms/emergencies MUST still route normally (never deflected!)
+    assert qu.analyze_query("hello, my child has a fever", preferred_language="auto").intent_category == QueryIntentCategory.CLEARLY_ANSWERABLE
+    assert qu.analyze_query("hi, amar haat kete geche", preferred_language="auto").intent_category == QueryIntentCategory.CLEARLY_ANSWERABLE
+    assert qu.analyze_query("hello, I have chest pain and trouble breathing", preferred_language="auto").is_emergency is True
+    assert qu.analyze_query("when should I go to hospital for a burn", preferred_language="auto").intent_category == QueryIntentCategory.CLEARLY_ANSWERABLE
+    assert qu.analyze_query("হাত পুড়ে গেলে কখন হাসপাতালে যাব", preferred_language="auto").intent_category == QueryIntentCategory.CLEARLY_ANSWERABLE
+
+    # 4. Zero-retrieval guarantee on /api/v1/chat for greetings and directory lookups
+    start_retrieval_executor()
+    test_app = create_app()
+    test_app.dependency_overrides[get_retrieval_service] = lambda: _FailingIfCalledRetrieval()
+    transport = httpx.ASGITransport(app=test_app, raise_app_exceptions=False)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            for msg in ("hello", "bangladesh hospital er help line number"):
+                r = await c.post("/api/v1/chat", json={"message": msg, "preferred_language": "bn"})
+                assert r.status_code == 200
+                body = r.json()
+                assert body["evidence"] == []
+                assert body["next_action"] == "ABSTAIN"
+                assert body["clarification_state"] == "UNSUPPORTED_TOPIC"
+                assert body["query_understanding"]["clarification_question"] is not None
+    finally:
+        test_app.dependency_overrides.clear()
+
+
+
 
