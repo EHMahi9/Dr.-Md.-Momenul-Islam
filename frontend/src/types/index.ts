@@ -266,6 +266,7 @@ export interface Message {
   sender: 'user' | 'assistant';
   text: string;
   timestamp: string;
+  responseLanguage?: string;
   isVoiceAuditDemo?: boolean;
   outcomeState?: RetrievalOutcomeState;
   confidenceAssessment?: ConfidenceAssessment;

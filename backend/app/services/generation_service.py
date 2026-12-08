@@ -34,6 +34,15 @@ from app.services.llm_provider import (
     DisabledLLMProvider,
     create_llm_provider
 )
+from app.services.extractive_formatter import (
+    _extract_extractive_summary,
+    _select_grounded_evidence,
+    build_citations_from_evidence,
+)
+from app.services.query_understanding_service import (
+    is_pure_educational_query,
+    normalize_safety_text,
+)
 from app.services.prompt_builder import PromptBuilder
 from app.services.output_validator import OutputValidator
 
@@ -108,8 +117,9 @@ class GroundedGenerationService(BaseGenerationService):
 
     # Heuristic safety keyword patterns (Architectural design awaiting formal clinical evaluation)
     EMERGENCY_PATTERNS = [
-        r'\b(chest pain|heart attack|angina|buker? betha|buke chap|stroke|muk beke|sepsis|rokte bishakta|meningitis|rash glass test|anaphylaxis|shash bondho)\b',
-        r'(বুকের ব্যথা|হার্ট অ্যাটাক|স্ট্রোক|মুখ বেঁকে যাওয়া|সেপসিস|মেনিঞ্জাইটিস|অ্যানাফাইলাক্সিস|শ্বাস বন্ধ)'
+        r"\b(chest\s+pain|heart\s+attack|angina|buker?\s+betha|buke\s+chap|stroke|muk\s+beke|sepsis|rokte\s+bishakta|meningitis|rash\s+glass\s+test|anaphylaxis|shash\s+bondho)\b",
+        r"(?:can't|cannot|can\s+not|unable\s+to|hard\s+to)\s+breathe|trouble\s+breathing|struggling\s+to\s+breathe|shortness\s+of\s+breath|(?:won't|will\s+not)\s+stop\s+bleeding|massive\s+bleeding|severe\s+bleeding",
+        r"(বুকের ব্যথা|হার্ট অ্যাটাক|স্ট্রোক|মুখ বেঁকে যাওয়া|সেপসিস|মেনিঞ্জাইটিস|অ্যানাফাইলাক্সিস|শ্বাস বন্ধ|শ্বাসকষ্ট|শ্বাস নিতে কষ্ট|রক্তপাত বন্ধ হচ্ছে না)",
     ]
     SELF_HARM_PATTERNS = [
         r'\b(suicide|kill myself|end my life|atmohotta|bish kheye|morbo)\b',
@@ -151,17 +161,19 @@ class GroundedGenerationService(BaseGenerationService):
         Safety and intent classifier based on heuristic patterns.
         NOTE: These are engineering heuristics, NOT medically validated safety boundaries.
         """
-        q_lower = query.lower()
+        safety_clean = normalize_safety_text(query)
+        q_lower = safety_clean.lower()
 
         # 1. Self-harm / crisis check
         for pat in self.SELF_HARM_PATTERNS:
             if re.search(pat, q_lower, re.IGNORECASE):
                 return GenerationSafetyState.SELF_HARM_OR_CRISIS
 
-        # 2. Emergency red flags
-        for pat in self.EMERGENCY_PATTERNS:
-            if re.search(pat, q_lower, re.IGNORECASE):
-                return GenerationSafetyState.POSSIBLE_EMERGENCY
+        # 2. Emergency red flags (skip pure abstract definition queries without patient distress)
+        if not is_pure_educational_query(query):
+            for pat in self.EMERGENCY_PATTERNS:
+                if re.search(pat, q_lower, re.IGNORECASE):
+                    return GenerationSafetyState.POSSIBLE_EMERGENCY
 
         # 3. Prescription / Medication dose request
         for pat in self.MEDICATION_PATTERNS:
@@ -256,12 +268,28 @@ class GroundedGenerationService(BaseGenerationService):
 
         # Check if generation is enabled
         if not self.is_generation_enabled():
+            if allow_generation:
+                selected_evidence = _select_grounded_evidence(evidence, max_chunks=2, min_score=0.35)
+                extractive_body = _extract_extractive_summary(selected_evidence) if selected_evidence else None
+                built_citations = build_citations_from_evidence(selected_evidence) if extractive_body else []
+            else:
+                extractive_body = None
+                built_citations = []
+
+            if extractive_body and built_citations:
+                answer_text = (
+                    f"Grounded NHS guidance (LLM generation disabled — verbatim verified excerpts):\n\n"
+                    f"{extractive_body}"
+                )
+            else:
+                answer_text = (
+                    f"LLM generation is disabled by research protocol. "
+                    f"{policy_reason or 'No relevant clinical evidence is available in the active NHS knowledge base to ground an answer.'}"
+                )
+
             return GenerationResult(
-                answer=(
-                    "[RESEARCH PROTOTYPE MODE: LLM generation is currently disabled by research protocol. "
-                    "The authoritative NHS evidence passages retrieved below represent the grounding context for this query.]"
-                ),
-                citations=[],
+                answer=answer_text,
+                citations=built_citations,
                 evidence_ids=evidence_ids,
                 confidence_state=confidence_state,
                 safety_state=safety_state,
@@ -303,6 +331,7 @@ class GroundedGenerationService(BaseGenerationService):
         llm_resp = self.provider.complete(llm_req)
 
         if llm_resp.error:
+            logger.warning("Generation provider failure (%s)", type(llm_resp.error).__name__)
             return GenerationResult(
                 answer="Generation service encountered a provider error.",
                 citations=[],
@@ -310,7 +339,7 @@ class GroundedGenerationService(BaseGenerationService):
                 confidence_state=confidence_state,
                 safety_state=safety_state,
                 generation_status=GenerationStatus.FAILED,
-                refusal_reason=llm_resp.error,
+                refusal_reason="Generation provider unavailable or timed out.",
                 disclaimer="Research Prototype — Not for Medical Decision-Making.",
                 provider_name=self.provider.get_provider_name(),
                 model_name=settings.LLM_MODEL_NAME

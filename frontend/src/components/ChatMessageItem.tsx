@@ -1,65 +1,116 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  User,
   Activity,
   AlertCircle,
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
+  Info,
   Layers,
-  CheckCircle2,
-  AlertTriangle,
-  HelpCircle,
-  XCircle,
+  Play,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  BookOpen,
-  Info,
-  Play,
 } from 'lucide-react';
-import { Message, RetrievalOutcomeState } from '../types';
+import { Message, RetrievalOutcomeState, RetrievedEvidenceChunk } from '../types';
 import { EvidenceCard } from './EvidenceCard';
 import { CitationLink } from './CitationLink';
 import { AudioPlayButton } from './AudioPlayButton';
+import { OUTCOME_LABELS, UI_STRINGS, resolveUiLang } from '../i18n';
 import { cadenceForTurn, fetchPrototypeAudioUrl } from '../services/voiceClient';
 
 interface ChatMessageItemProps {
   message: Message;
   onSelectOption?: (text: string) => void;
+  onOpenSpecs?: () => void;
+  onResetQuestion?: () => void;
   isLatestAssistant?: boolean;
   isLoading?: boolean;
   voiceEnabled?: boolean;
+  voiceOnline?: boolean;
+}
+
+function cleanDisplayGuidance(raw: string): string {
+  return raw
+    .replace(/^Grounded NHS guidance \(LLM generation disabled[^)]*\):\s*/i, '')
+    .replace(/^LLM generation is disabled by research protocol\.\s*/i, '')
+    .replace(/(\[\d+\]\s+[^\n(]+?)\s*\(DOC-NHS-\d+-[A-Z0-9-]+\):/g, '$1:')
+    .trim();
+}
+
+function extractUrgentWarnings(evidence: RetrievedEvidenceChunk[]): string[] {
+  const anchorId = evidence[0]?.parent_source_id;
+  const relevant = evidence.filter(
+    (c, idx) => idx === 0 || (c.parent_source_id === anchorId && c.rerank_score >= 0.35)
+  );
+  const warnings: string[] = [];
+  const seen = new Set<string>();
+  const markerRe = /\b(immediate\s+action\s+required|call\s+999|go\s+to\s+a&e|urgent\s+advice|call\s+111)\b/i;
+
+  for (const chunk of relevant) {
+    const lines = (chunk.text || '')
+      .split(/\n+/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    let collecting = false;
+    const buffer: string[] = [];
+
+    const flush = () => {
+      if (buffer.length > 0) {
+        const text = buffer.join(' · ');
+        if (!seen.has(text)) {
+          seen.add(text);
+          warnings.push(text);
+        }
+        buffer.length = 0;
+      }
+      collecting = false;
+    };
+
+    for (const ln of lines) {
+      if (markerRe.test(ln)) {
+        flush();
+        collecting = true;
+        buffer.push(ln);
+      } else if (collecting) {
+        if (/^(Find your nearest|Information:|Do not drive)/i.test(ln)) {
+          flush();
+        } else {
+          buffer.push(ln);
+        }
+      }
+    }
+    flush();
+  }
+  return warnings.slice(0, 3);
 }
 
 export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
   message,
   onSelectOption,
+  onOpenSpecs,
+  onResetQuestion,
   isLatestAssistant = true,
   isLoading = false,
   voiceEnabled = true,
+  voiceOnline = true,
 }) => {
   const isUser = message.sender === 'user';
-  const policy = message.evidencePresentationPolicy || 'SHOW_GROUNDING_CARDS';
-  const isAbstention =
-    policy === 'SUPPRESS_UNRELATED_CARDS_SHOW_ABSTENTION' ||
-    message.outcomeState === 'NO_RELEVANT_EVIDENCE' ||
-    message.outcomeState === 'UNSUPPORTED_BY_ACTIVE_CORPUS';
-
-  const [showEvidence, setShowEvidence] = useState(!isAbstention);
+  const [showEvidence, setShowEvidence] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [showAltTranslation, setShowAltTranslation] = useState(false);
   const [auditOrigUrl, setAuditOrigUrl] = useState<string | null>(null);
   const [auditSynthUrl, setAuditSynthUrl] = useState<string | null>(null);
   const [auditErr, setAuditErr] = useState<string | null>(null);
 
+  const evidence = message.evidence || [];
+  const urgentWarnings = useMemo(() => extractUrgentWarnings(evidence), [evidence]);
+
   if (isUser) {
     return (
-      <div className="flex gap-3 justify-end items-start mb-6">
-        <div className="bg-teal-700 text-white rounded-2xl rounded-tr-sm px-4 py-3 max-w-[85%] sm:max-w-[70%] shadow-sm">
+      <div className="flex justify-end mb-5">
+        <div className="bg-teal-700 text-white rounded-2xl rounded-tr-sm px-4 py-2.5 max-w-[85%] sm:max-w-[75%] shadow-sm">
           <p className="text-sm leading-relaxed whitespace-pre-wrap">{message.text}</p>
-          <div className="text-[10px] text-teal-200 mt-1 text-right">{message.timestamp}</div>
-        </div>
-        <div className="w-8 h-8 rounded-full bg-stone-200 dark:bg-slate-800 text-stone-600 dark:text-slate-300 flex items-center justify-center flex-shrink-0 text-xs font-semibold">
-          <User className="w-4 h-4" />
         </div>
       </div>
     );
@@ -83,19 +134,19 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
     };
 
     return (
-      <div className="flex gap-3 justify-start items-start mb-8">
-        <div className="w-8 h-8 rounded-full bg-teal-700 text-white flex items-center justify-center flex-shrink-0 shadow-sm">
-          <Activity className="w-4 h-4" />
+      <div className="flex gap-3 items-start mb-6">
+        <div className="w-7 h-7 rounded-lg bg-teal-700 text-white flex items-center justify-center flex-shrink-0 mt-0.5">
+          <Activity className="w-3.5 h-3.5" />
         </div>
-        <div className="flex-1 max-w-full sm:max-w-[90%] bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
-          <div className="flex items-center justify-between flex-wrap gap-2">
-            <span className="inline-flex items-center gap-1.5 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 px-2.5 py-1 rounded-full text-xs font-medium">
-              <ShieldCheck className="w-3.5 h-3.5" />
-              Ethical Voice Provenance Audit
+        <div className="flex-1 bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-teal-800 dark:text-teal-300">
+              <ShieldCheck className="w-4 h-4" />
+              Voice Provenance Comparison
             </span>
             <span className="text-[11px] text-stone-400 dark:text-slate-500">{message.timestamp}</span>
           </div>
-          <p className="text-xs sm:text-sm text-stone-700 dark:text-slate-200 leading-relaxed whitespace-pre-line">
+          <p className="text-xs sm:text-sm text-stone-600 dark:text-slate-300 leading-relaxed whitespace-pre-line">
             {message.text}
           </p>
           {auditErr && (
@@ -104,43 +155,39 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
             </p>
           )}
           <div className="grid sm:grid-cols-2 gap-3">
-            <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-900/70 bg-amber-50/50 dark:bg-amber-950/20 space-y-2">
-              <div className="text-xs font-bold text-amber-900 dark:text-amber-300">
-                1. Authentic Original Interview Audio
+            <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-900/70 bg-amber-50/40 dark:bg-amber-950/20 space-y-2">
+              <div className="text-xs font-semibold text-amber-900 dark:text-amber-300">
+                1. Authentic Original Recording
               </div>
-              <p className="text-[11px] text-stone-600 dark:text-slate-400">
-                Historical clip of Dr. Md. Momenul Islam (`X-Voice-Provenance` verified).
-              </p>
               {auditOrigUrl ? (
                 <audio controls autoPlay src={auditOrigUrl} className="w-full h-9" />
               ) : (
                 <button
                   type="button"
+                  disabled={!voiceOnline}
                   onClick={() => loadComparison('original')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white text-xs font-semibold"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  <span>Load Authentic Clip</span>
+                  <span>{voiceOnline ? 'Load Original Clip' : 'Voice Offline'}</span>
                 </button>
               )}
             </div>
-            <div className="p-3 rounded-xl border border-teal-200 dark:border-teal-900/70 bg-teal-50/50 dark:bg-teal-950/20 space-y-2">
-              <div className="text-xs font-bold text-teal-900 dark:text-teal-300">
+            <div className="p-3 rounded-xl border border-teal-200 dark:border-teal-900/70 bg-teal-50/40 dark:bg-teal-950/20 space-y-2">
+              <div className="text-xs font-semibold text-teal-900 dark:text-teal-300">
                 2. IndicF5 AI Synthetic Tribute
               </div>
-              <p className="text-[11px] text-stone-600 dark:text-slate-400">
-                Zero-shot synthetic attribution statement (`X-AI-Synthetic-Attribution` verified).
-              </p>
               {auditSynthUrl ? (
                 <audio controls autoPlay src={auditSynthUrl} className="w-full h-9" />
               ) : (
                 <button
                   type="button"
+                  disabled={!voiceOnline}
                   onClick={() => loadComparison('synthetic')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white text-xs font-semibold"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  <span>Load AI Attribution Clip</span>
+                  <span>{voiceOnline ? 'Load AI Attribution Clip' : 'Voice Offline'}</span>
                 </button>
               )}
             </div>
@@ -150,294 +197,187 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
     );
   }
 
-  const evidence = message.evidence || [];
-  const outcome = message.outcomeState || 'SUPPORTED_RETRIEVAL';
+  const qu = message.queryUnderstanding;
+  const uiLang = resolveUiLang(message.responseLanguage || qu?.resolved_response_language);
+  const strings = UI_STRINGS[uiLang];
+  const policy = message.evidencePresentationPolicy || 'SHOW_GROUNDING_CARDS';
+  const outcome: RetrievalOutcomeState = message.outcomeState || 'SUPPORTED_RETRIEVAL';
   const assessment = message.confidenceAssessment;
   const genResult = message.generationResult;
   const genStatus = genResult?.generation_status || (message.generationEnabled ? 'COMPLETED' : 'DISABLED');
-  const qu = message.queryUnderstanding;
+
   const isEmergency = Boolean(
     qu?.is_emergency || message.nextAction === 'EMERGENCY' || policy === 'SHOW_EMERGENCY_OVERRIDE'
   );
   const isSafetyRefusal = !isEmergency && genStatus === 'REFUSED_SAFETY';
+  const isAbstention =
+    policy === 'SUPPRESS_UNRELATED_CARDS_SHOW_ABSTENTION' ||
+    outcome === 'NO_RELEVANT_EVIDENCE' ||
+    outcome === 'UNSUPPORTED_BY_ACTIVE_CORPUS';
 
-  // Choose concise, verified speakable text strictly from grounded/clarification/emergency content
+  const cleanedGuidance = genResult?.answer ? cleanDisplayGuidance(genResult.answer) : '';
+  const hasGroundedAnswer = Boolean(
+    cleanedGuidance &&
+      (genStatus === 'COMPLETED' || (genStatus === 'DISABLED' && (genResult?.citations?.length || 0) > 0))
+  );
+
   const speakableText = (() => {
     if (isSafetyRefusal) return '';
     if (isEmergency) {
-      return qu?.emergency_advice?.action_advice_bn || qu?.emergency_advice?.action_advice_en || message.text || '';
+      return uiLang === 'bn'
+        ? qu?.emergency_advice?.action_advice_bn || qu?.emergency_advice?.action_advice_en || ''
+        : qu?.emergency_advice?.action_advice_en || qu?.emergency_advice?.action_advice_bn || '';
     }
     if (qu?.clarification_question) {
-      return qu.clarification_question.question_text_bn || qu.clarification_question.question_text_en || '';
+      return uiLang === 'bn'
+        ? qu.clarification_question.question_text_bn || qu.clarification_question.question_text_en
+        : qu.clarification_question.question_text_en || qu.clarification_question.question_text_bn;
     }
-    if (genResult?.answer && genStatus === 'COMPLETED') {
-      return genResult.answer;
+    if (hasGroundedAnswer) {
+      return cleanedGuidance.replace(/\[\d+\]\s*/g, '');
     }
     if (!isAbstention && evidence.length > 0) {
-      const top = evidence[0];
-      return `${top.source_title}. ${top.text.slice(0, 420)}`;
+      return `${evidence[0].source_title}. ${evidence[0].text}`;
     }
-    return assessment?.summary_reason || message.text || '';
+    return '';
   })();
 
-  const renderOutcomeBadge = (state: RetrievalOutcomeState) => {
-    switch (state) {
-      case 'SUPPORTED_RETRIEVAL':
-        return (
-          <div className="flex items-center gap-1.5 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 px-2.5 py-1 rounded-full text-xs font-medium">
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-            <span>Strong Clinical Evidence Found</span>
-          </div>
-        );
-      case 'LOW_CONFIDENCE_RETRIEVAL':
-        return (
-          <div className="flex items-center gap-1.5 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 px-2.5 py-1 rounded-full text-xs font-medium">
-            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-            <span>Limited Evidence Coverage</span>
-          </div>
-        );
-      case 'POSSIBLE_MISMATCH':
-        return (
-          <div className="flex items-center gap-1.5 bg-stone-100 dark:bg-slate-800 text-stone-700 dark:text-slate-300 border border-stone-200 dark:border-slate-700 px-2.5 py-1 rounded-full text-xs font-medium">
-            <HelpCircle className="w-3.5 h-3.5 text-stone-500" />
-            <span>Possible Topic Mismatch</span>
-          </div>
-        );
-      case 'UNSUPPORTED_BY_ACTIVE_CORPUS':
-        return (
-          <div className="flex items-center gap-1.5 bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-300 border border-rose-200 dark:border-rose-800 px-2.5 py-1 rounded-full text-xs font-medium">
-            <XCircle className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
-            <span>Topic Not in Active Knowledge Base</span>
-          </div>
-        );
-      case 'NO_RELEVANT_EVIDENCE':
-      default:
-        return (
-          <div className="flex items-center gap-1.5 bg-stone-100 dark:bg-slate-800 text-stone-700 dark:text-slate-300 border border-stone-300 dark:border-slate-700 px-2.5 py-1 rounded-full text-xs font-medium">
-            <ShieldAlert className="w-3.5 h-3.5 text-stone-500" />
-            <span>No Supporting Evidence Found</span>
-          </div>
-        );
+  const handleOptionClick = (opt: string) => {
+    const low = opt.toLowerCase();
+    if (low.includes('view covered conditions') && onOpenSpecs) {
+      onOpenSpecs();
+      return;
     }
+    if (low.includes('ask another') && onResetQuestion) {
+      onResetQuestion();
+      return;
+    }
+    onSelectOption?.(opt);
   };
 
-  const renderGenerationContent = () => {
-    switch (genStatus) {
-      case 'COMPLETED':
-        if (!genResult) return null;
-        return (
-          <div className="space-y-3 pt-1">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-teal-800 dark:text-teal-300 border-b border-stone-100 dark:border-slate-800 pb-2">
-              <Sparkles className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
-              <span>Evidence-Grounded Synthesis ({genResult.provider_name})</span>
-            </div>
+  const primaryEmergencyText =
+    uiLang === 'bn'
+      ? qu?.emergency_advice?.action_advice_bn || message.text
+      : qu?.emergency_advice?.action_advice_en || message.text;
+  const secondaryEmergencyText =
+    uiLang === 'bn' ? qu?.emergency_advice?.action_advice_en : qu?.emergency_advice?.action_advice_bn;
 
-            <div className="text-sm leading-relaxed text-stone-800 dark:text-slate-200 whitespace-pre-line font-sans">
-              {genResult.answer}
-            </div>
-
-            {genResult.citations && genResult.citations.length > 0 && (
-              <div className="pt-2 flex items-center gap-1.5 flex-wrap">
-                <span className="text-[11px] font-medium text-stone-500 dark:text-slate-400 mr-1">
-                  Grounded References:
-                </span>
-                {genResult.citations.map((cit) => (
-                  <CitationLink key={cit.citation_index} citation={cit} />
-                ))}
-              </div>
-            )}
-
-            <div className="text-[11px] text-stone-400 dark:text-slate-500 italic pt-1 border-t border-stone-100 dark:border-slate-800">
-              {genResult.disclaimer}
-            </div>
-          </div>
-        );
-
-      case 'REFUSED_SAFETY':
-        return (
-          <div className="bg-rose-50/80 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-xl p-4 text-xs text-rose-900 dark:text-rose-200 leading-relaxed space-y-1.5">
-            <div className="flex items-center gap-1.5 font-semibold text-xs text-rose-800 dark:text-rose-300">
-              <ShieldAlert className="w-4 h-4 text-rose-600 dark:text-rose-400" />
-              <span>Safety Guardrail Triggered</span>
-            </div>
-            <p className="text-xs leading-relaxed">
-              {genResult?.refusal_reason || 'Direct synthesis refused for potential emergency or high-risk inquiry.'}
-            </p>
-          </div>
-        );
-
-      case 'REFUSED_INSUFFICIENT_EVIDENCE':
-        return (
-          <div className="bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-xl p-4 text-xs text-amber-900 dark:text-amber-200 leading-relaxed space-y-1.5">
-            <div className="flex items-center gap-1.5 font-semibold text-xs text-amber-800 dark:text-amber-300">
-              <BookOpen className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-              <span>Insufficient Evidence for Grounded Answer</span>
-            </div>
-            <p className="text-xs leading-relaxed">
-              {genResult?.refusal_reason || 'The retrieved NHS evidence does not contain sufficient clinical detail for this query.'}
-            </p>
-          </div>
-        );
-
-      case 'FAILED':
-        return (
-          <div className="bg-rose-50/80 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-xl p-4 text-xs text-rose-900 dark:text-rose-200 leading-relaxed">
-            <div className="flex items-center gap-1.5 font-semibold mb-1 text-xs text-rose-800 dark:text-rose-300">
-              <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400" />
-              <span>Generation Error</span>
-            </div>
-            <p className="text-xs">
-              {genResult?.refusal_reason || 'Synthesis failed post-generation validation checks.'}
-            </p>
-          </div>
-        );
-
-      case 'DISABLED':
-      default:
-        return (
-          <div className="bg-stone-50 dark:bg-slate-950/60 border border-stone-200/80 dark:border-slate-800 rounded-xl p-3.5 text-xs text-stone-600 dark:text-slate-300 leading-relaxed">
-            <div className="flex items-center gap-1.5 font-medium text-stone-700 dark:text-slate-200 mb-1">
-              <ShieldAlert className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-              <span>Direct Evidence Grounding (Synthetic LLM Generation Disabled)</span>
-            </div>
-            <p className="text-[11px] text-stone-500 dark:text-slate-400 leading-normal">
-              To eliminate AI hallucinations, answers are presented as verified NHS passages retrieved directly by dual-anchor semantic ranking.
-            </p>
-          </div>
-        );
-    }
-  };
+  const primaryClarificationText = qu?.clarification_question
+    ? uiLang === 'bn'
+      ? qu.clarification_question.question_text_bn
+      : qu.clarification_question.question_text_en
+    : '';
+  const secondaryClarificationText = qu?.clarification_question
+    ? uiLang === 'bn'
+      ? qu.clarification_question.question_text_en
+      : qu.clarification_question.question_text_bn
+    : '';
 
   return (
-    <div className="flex gap-3 justify-start items-start mb-8">
-      <div className="w-8 h-8 rounded-full bg-teal-700 text-white flex items-center justify-center flex-shrink-0 shadow-sm">
-        <Activity className="w-4 h-4" />
+    <div className="flex gap-3 items-start mb-6">
+      <div className="w-7 h-7 rounded-lg bg-teal-700 text-white flex items-center justify-center flex-shrink-0 mt-0.5">
+        <Activity className="w-3.5 h-3.5" />
       </div>
 
-      <div className="flex-1 max-w-full sm:max-w-[90%] space-y-3.5">
-        {/* Urgent Emergency Alert Banner (Takes Priority Over Routine Retrieval UI) */}
-        {isEmergency && (
+      <div className="flex-1 min-w-0 space-y-3">
+        {isEmergency ? (
           <div
             role="alert"
-            className="bg-red-600 text-white p-4 sm:p-5 rounded-2xl shadow-md space-y-2 border border-red-700"
+            className="bg-red-600 text-white p-4 sm:p-5 rounded-2xl shadow-sm space-y-2.5 border border-red-700"
           >
             <div className="flex items-center gap-2 font-bold text-sm sm:text-base">
-              <ShieldAlert className="w-5 h-5 text-white flex-shrink-0" />
+              <ShieldAlert className="w-5 h-5 flex-shrink-0" />
               <span>
                 {qu?.emergency_advice
-                  ? `${qu.emergency_advice.alert_title_bn} / ${qu.emergency_advice.alert_title_en}`
-                  : 'Potential Medical Emergency Detected'}
+                  ? uiLang === 'bn'
+                    ? qu.emergency_advice.alert_title_bn
+                    : qu.emergency_advice.alert_title_en
+                  : 'Potential Medical Emergency'}
               </span>
             </div>
-            <p className="text-xs sm:text-sm leading-relaxed text-red-50">
-              {qu?.emergency_advice?.action_advice_bn || message.text}
-            </p>
-            {qu?.emergency_advice?.action_advice_en && (
-              <p className="text-xs leading-relaxed text-red-100 italic">
-                {qu.emergency_advice.action_advice_en}
-              </p>
+            <p className="text-sm leading-relaxed text-red-50">{primaryEmergencyText}</p>
+            {secondaryEmergencyText && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowAltTranslation((p) => !p)}
+                  className="text-xs underline text-red-100/90 hover:text-white"
+                >
+                  {showAltTranslation ? strings.hideTranslation : strings.showTranslation}
+                </button>
+                {showAltTranslation && (
+                  <p className="text-xs leading-relaxed text-red-100 mt-1.5">{secondaryEmergencyText}</p>
+                )}
+              </div>
             )}
-            <div className="pt-2 border-t border-red-500/60 flex items-center justify-between text-xs font-semibold flex-wrap gap-2">
-              <span>জরুরি সেবা / Emergency Helpline:</span>
-              <span className="bg-white text-red-700 px-2 py-0.5 rounded font-mono font-bold">
-                {qu?.emergency_advice?.emergency_contact || '999 (UK) / 999 (BD) / Local Emergency Services'}
+            <div className="pt-2.5 border-t border-red-500/60 flex items-center justify-between text-xs font-semibold flex-wrap gap-2">
+              <span>{strings.emergencyHelpline}:</span>
+              <span className="bg-white text-red-700 px-2.5 py-0.5 rounded-md font-mono font-bold">
+                {qu?.emergency_advice?.emergency_contact || '999'}
               </span>
             </div>
           </div>
-        )}
-
-        {/* Emergency Spoken Tribute Player (Optional, never crowds out banner) */}
-        {isEmergency && voiceEnabled && speakableText && (
-          <AudioPlayButton
-            text={speakableText}
-            cadence={cadenceForTurn(message.nextAction)}
-            variant="block"
-          />
-        )}
-
-        {/* Routine Clinical Verification Card (Suppressed during active emergency priority) */}
-        {!isEmergency && (
-          <div className="bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3.5 transition-colors">
-            {/* Verification & Outcome Header */}
-            <div className="flex items-center justify-between flex-wrap gap-2">
+        ) : (
+          <div className="bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3.5">
+            {/* Compact Status Header */}
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2 flex-wrap">
-                {!isSafetyRefusal && renderOutcomeBadge(outcome)}
-
-                {message.nextAction === 'CLARIFY' && (
-                  <span className="inline-flex items-center gap-1 bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-800 px-2.5 py-0.5 rounded-full text-xs font-medium">
-                    <HelpCircle className="w-3 h-3 text-teal-600 dark:text-teal-400" />
-                    Clarification Needed ({message.contextState?.clarification_turn_count || 1}/3)
+                {!isSafetyRefusal && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${
+                      outcome === 'SUPPORTED_RETRIEVAL'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                        : outcome === 'LOW_CONFIDENCE_RETRIEVAL'
+                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                          : 'bg-stone-100 dark:bg-slate-800 text-stone-700 dark:text-slate-300 border-stone-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {OUTCOME_LABELS[outcome][uiLang]}
                   </span>
                 )}
-                {message.nextAction === 'ABSTAIN' && !isSafetyRefusal && (
-                  <span className="inline-flex items-center gap-1 bg-stone-100 dark:bg-slate-800 text-stone-700 dark:text-slate-300 border border-stone-300 dark:border-slate-700 px-2.5 py-0.5 rounded-full text-xs font-medium">
-                    <ShieldAlert className="w-3 h-3 text-stone-500" />
-                    Cautious Abstention
+                {message.nextAction === 'CLARIFY' && (
+                  <span className="text-[11px] font-medium text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/50 px-2 py-0.5 rounded-full border border-teal-200 dark:border-teal-800">
+                    {strings.clarificationHeader} ({message.contextState?.clarification_turn_count || 1}/3)
                   </span>
                 )}
               </div>
               <span className="text-[11px] text-stone-400 dark:text-slate-500">{message.timestamp}</span>
             </div>
 
-            {/* Active Session Slots */}
-            {message.contextState &&
-              (message.contextState.symptom || message.contextState.body_location || message.contextState.duration) && (
-                <div className="flex items-center gap-1.5 flex-wrap text-[11px] bg-stone-50/70 dark:bg-slate-950/60 px-2.5 py-1.5 rounded-lg border border-stone-100 dark:border-slate-800">
-                  <span className="text-stone-400 dark:text-slate-500 font-medium uppercase tracking-wider text-[9.5px] mr-1">
-                    Context:
-                  </span>
-                  {message.contextState.body_location && (
-                    <span className="bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 text-stone-700 dark:text-slate-200 px-2 py-0.5 rounded font-medium">
-                      {message.contextState.body_location}
-                    </span>
-                  )}
-                  {message.contextState.symptom && (
-                    <span className="bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 text-stone-700 dark:text-slate-200 px-2 py-0.5 rounded font-medium">
-                      {message.contextState.symptom}
-                    </span>
-                  )}
-                  {message.contextState.duration && (
-                    <span className="bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 text-stone-700 dark:text-slate-200 px-2 py-0.5 rounded font-medium">
-                      {message.contextState.duration}
-                    </span>
-                  )}
-                </div>
-              )}
-
-            {/* Retrieval Assessment Explanation */}
-            {assessment && !isSafetyRefusal && (
-              <p className="text-xs sm:text-sm text-stone-700 dark:text-slate-200 leading-relaxed font-sans bg-stone-50/70 dark:bg-slate-950/60 p-3 rounded-xl border border-stone-100 dark:border-slate-800">
-                <strong className="text-stone-900 dark:text-white font-semibold">Retrieval Assessment:</strong>{' '}
-                {assessment.summary_reason}
-              </p>
-            )}
-
-            {/* Symptom Clarification Card for Underspecified Queries (Interactive only on active latest turn) */}
+            {/* Clarification / Out-of-Scope Guided Prompt */}
             {qu?.clarification_question && (
-              <div className="bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 rounded-xl p-4 text-xs text-teal-950 dark:text-teal-100 space-y-2.5">
-                <div className="flex items-center gap-1.5 font-semibold text-xs text-teal-900 dark:text-teal-300">
-                  <HelpCircle className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-                  <span>লক্ষণ স্পষ্টীকরণ &bull; Symptom Clarification</span>
-                </div>
-                <p className="text-xs sm:text-sm leading-relaxed text-teal-950 dark:text-teal-100 font-medium">
-                  {qu.clarification_question.question_text_bn}
+              <div className="space-y-2.5">
+                <p className="text-sm leading-relaxed text-stone-800 dark:text-slate-100 font-medium">
+                  {primaryClarificationText}
                 </p>
-                <p className="text-xs text-teal-800/80 dark:text-teal-300/80 italic">
-                  {qu.clarification_question.question_text_en}
-                </p>
-
+                {secondaryClarificationText && (
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => setShowAltTranslation((p) => !p)}
+                      className="text-xs text-teal-700 dark:text-teal-400 hover:underline"
+                    >
+                      {showAltTranslation ? strings.hideTranslation : strings.showTranslation}
+                    </button>
+                    {showAltTranslation && (
+                      <p className="text-xs text-stone-500 dark:text-slate-400 mt-1">
+                        {secondaryClarificationText}
+                      </p>
+                    )}
+                  </div>
+                )}
                 {qu.clarification_question.options.length > 0 && isLatestAssistant && (
-                  <div className="pt-2 flex items-center gap-2 flex-wrap">
-                    <span className="text-[11px] text-teal-800 dark:text-teal-300 font-medium">
-                      Select an option:
+                  <div className="pt-1 flex items-center gap-2 flex-wrap">
+                    <span className="text-[11px] text-stone-500 dark:text-slate-400">
+                      {strings.pickOption}
                     </span>
                     {qu.clarification_question.options.map((opt, idx) => (
                       <button
                         key={idx}
                         type="button"
                         disabled={isLoading}
-                        onClick={() => onSelectOption && onSelectOption(opt)}
-                        className="bg-white dark:bg-slate-900 hover:bg-teal-100 dark:hover:bg-teal-900/60 disabled:opacity-50 text-teal-900 dark:text-teal-200 border border-teal-300 dark:border-teal-700 px-3 py-1 rounded-full text-xs font-medium shadow-sm transition-colors cursor-pointer disabled:cursor-not-allowed"
+                        onClick={() => handleOptionClick(opt)}
+                        className="bg-stone-50 dark:bg-slate-800 hover:bg-teal-50 dark:hover:bg-teal-950/60 hover:border-teal-400 disabled:opacity-50 text-stone-800 dark:text-slate-200 border border-stone-200 dark:border-slate-700 px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer disabled:cursor-not-allowed"
                       >
                         {opt}
                       </button>
@@ -447,93 +387,160 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
               </div>
             )}
 
-            {/* Grounded Generation / Safety Content */}
+            {/* Primary Safety Refusal OR Extractive Clinical Guidance OR Calm Abstention */}
             {isSafetyRefusal ? (
               <div
                 role="alert"
-                className="bg-rose-50/80 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-xl p-4 text-xs text-rose-900 dark:text-rose-200 leading-relaxed space-y-1.5"
+                className="bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-xl p-3.5 text-sm text-rose-900 dark:text-rose-200 leading-relaxed space-y-1"
               >
                 <div className="flex items-center gap-1.5 font-semibold text-xs text-rose-800 dark:text-rose-300">
-                  <ShieldAlert className="w-4 h-4 text-rose-600 dark:text-rose-400" />
-                  <span>Safety Guardrail Triggered</span>
+                  <ShieldAlert className="w-4 h-4" />
+                  <span>{strings.safetyTitle}</span>
                 </div>
-                <p className="text-xs sm:text-sm leading-relaxed">
-                  {genResult?.answer || message.text}
-                </p>
+                <p>{genResult?.answer || message.text}</p>
               </div>
-            ) : (
-              renderGenerationContent()
+            ) : hasGroundedAnswer ? (
+              <div className="space-y-3">
+                <div className="text-sm leading-relaxed text-stone-800 dark:text-slate-200 whitespace-pre-line">
+                  {cleanedGuidance}
+                </div>
+
+                {genResult?.citations && genResult.citations.length > 0 && (
+                  <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                    {genResult.citations.map((cit) => (
+                      <CitationLink key={cit.citation_index} citation={cit} />
+                    ))}
+                    <span className="inline-flex items-center gap-1 text-[10.5px] text-stone-400 dark:text-slate-500 ml-1">
+                      <Sparkles className="w-3 h-3 text-teal-600 dark:text-teal-400" />
+                      {strings.verifiedBadge}
+                    </span>
+                  </div>
+                )}
+
+                {urgentWarnings.length > 0 && (
+                  <div className="rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900 p-3 space-y-1">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-300">
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      <span>{strings.urgentCareTitle}</span>
+                    </div>
+                    <ul className="space-y-1 text-xs text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
+                      {urgentWarnings.map((w, i) => (
+                        <li key={i}>{w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            ) : !qu?.clarification_question && !isAbstention && evidence.length > 0 ? (
+              <div className="space-y-3">
+                <div className="text-sm leading-relaxed text-stone-800 dark:text-slate-200 whitespace-pre-line">
+                  <span className="font-semibold">[1] {evidence[0].source_title}:</span>{'\n'}
+                  {evidence[0].text}
+                </div>
+                {urgentWarnings.length > 0 && (
+                  <div className="rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900 p-3 space-y-1">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-300">
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      <span>{strings.urgentCareTitle}</span>
+                    </div>
+                    <ul className="space-y-1 text-xs text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
+                      {urgentWarnings.map((w, i) => (
+                        <li key={i}>{w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            ) : !qu?.clarification_question ? (
+              <div className="rounded-xl bg-stone-50 dark:bg-slate-950/60 border border-stone-200 dark:border-slate-800 p-3.5 text-xs sm:text-sm text-stone-700 dark:text-slate-300 space-y-1">
+                <div className="flex items-center gap-1.5 font-semibold text-xs text-stone-800 dark:text-slate-200">
+                  <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                  <span>{strings.abstentionTitle}</span>
+                </div>
+                <p>{cleanedGuidance || assessment?.summary_reason || message.text}</p>
+              </div>
+            ) : null}
+
+            {/* Accordions: Sources & Why this answer (Collapsed by Default) */}
+            {(evidence.length > 0 || assessment) && (
+              <div className="pt-2 border-t border-stone-100 dark:border-slate-800 flex items-center gap-4 flex-wrap text-xs">
+                {evidence.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowEvidence((p) => !p)}
+                    className="inline-flex items-center gap-1.5 font-medium text-teal-700 dark:text-teal-300 hover:underline cursor-pointer"
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>{strings.sourcesLabel(evidence.length)}</span>
+                    {showEvidence ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  </button>
+                )}
+
+                {assessment && (
+                  <button
+                    type="button"
+                    onClick={() => setShowDiagnostics((p) => !p)}
+                    className="inline-flex items-center gap-1 text-stone-500 dark:text-slate-400 hover:text-stone-800 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    <Info className="w-3.5 h-3.5" />
+                    <span>{strings.diagnosticsLabel}</span>
+                    {showDiagnostics ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                  </button>
+                )}
+              </div>
             )}
 
-            {/* Father Voice Tribute Playback Control (when enabled & safe) */}
-            {voiceEnabled && speakableText && (
-              <AudioPlayButton
-                text={speakableText}
-                cadence={cadenceForTurn(message.nextAction)}
-                variant="block"
-              />
+            {showDiagnostics && (
+              <div className="p-3 rounded-xl bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 text-xs text-stone-600 dark:text-slate-300 space-y-1.5">
+                {assessment?.summary_reason && <p>{assessment.summary_reason}</p>}
+                {message.contextState &&
+                  (message.contextState.symptom ||
+                    message.contextState.body_location ||
+                    message.contextState.duration) && (
+                    <div className="flex flex-wrap gap-1.5 pt-0.5 text-[11px]">
+                      {message.contextState.body_location && (
+                        <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700">
+                          Location: {message.contextState.body_location}
+                        </span>
+                      )}
+                      {message.contextState.symptom && (
+                        <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700">
+                          Symptom: {message.contextState.symptom}
+                        </span>
+                      )}
+                      {message.contextState.duration && (
+                        <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700">
+                          Duration: {message.contextState.duration}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                {message.retrievalMetadata && (
+                  <p className="text-[11px] font-mono text-stone-500 dark:text-slate-400">
+                    {message.retrievalMetadata.strategy_name} · {message.retrievalMetadata.active_chunks_count} chunks
+                  </p>
+                )}
+              </div>
             )}
           </div>
         )}
 
-        {/* Evidence Section */}
-        {evidence.length > 0 && !isEmergency && (
-          <div className="space-y-2.5 pt-1">
-            <div className="flex items-center justify-between px-1">
-              <button
-                type="button"
-                onClick={() => setShowEvidence(!showEvidence)}
-                className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-stone-800 dark:text-slate-200 hover:text-teal-800 dark:hover:text-teal-300 transition-colors cursor-pointer"
-              >
-                <Layers className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-                <span>
-                  {isAbstention
-                    ? `Retrieved Candidates (${evidence.length} Unrelated Passages)`
-                    : `Grounded Clinical Evidence (${evidence.length} NHS Passages)`}
-                </span>
-                {showEvidence ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-              </button>
+        {/* Voice Playback (shown cleanly below card when enabled and non-empty) */}
+        {voiceEnabled && speakableText && (
+          <AudioPlayButton
+            text={speakableText}
+            cadence={cadenceForTurn(message.nextAction)}
+            variant="block"
+            voiceOnline={voiceOnline}
+          />
+        )}
 
-              <button
-                type="button"
-                onClick={() => setShowDiagnostics(!showDiagnostics)}
-                className="text-[11px] text-stone-400 dark:text-slate-500 hover:text-teal-700 dark:hover:text-teal-300 flex items-center gap-1 transition-colors cursor-pointer"
-              >
-                <Info className="w-3 h-3" />
-                <span>Diagnostics</span>
-              </button>
-            </div>
-
-            {showDiagnostics && message.retrievalMetadata && (
-              <div className="p-3 bg-stone-100 dark:bg-slate-900 rounded-xl text-xs font-mono text-stone-600 dark:text-slate-300 border border-stone-200 dark:border-slate-700 space-y-1">
-                <div className="flex justify-between">
-                  <span>Strategy:</span>
-                  <span>{message.retrievalMetadata.strategy_name}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>Candidate:</span>
-                  <span>{message.retrievalMetadata.active_candidate}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>Corpus Chunks:</span>
-                  <span>{message.retrievalMetadata.active_chunks_count}</span>
-                </div>
-              </div>
-            )}
-
-            {isAbstention && !showEvidence && (
-              <div className="text-xs text-stone-500 dark:text-slate-400 italic px-1">
-                Candidate passages collapsed by default to prevent misleading clinical guidance. Expand above to inspect raw retrieval candidates.
-              </div>
-            )}
-
-            {showEvidence && (
-              <div className="grid grid-cols-1 gap-3 pt-1">
-                {evidence.map((chunk, idx) => (
-                  <EvidenceCard key={chunk.chunk_id || idx} chunk={chunk} isTopRank={idx === 0} />
-                ))}
-              </div>
-            )}
+        {/* Expanded NHS Source Passages */}
+        {showEvidence && evidence.length > 0 && !isEmergency && (
+          <div className="grid grid-cols-1 gap-3 pt-1">
+            {evidence.map((chunk, idx) => (
+              <EvidenceCard key={chunk.chunk_id || idx} chunk={chunk} isTopRank={idx === 0} />
+            ))}
           </div>
         )}
       </div>

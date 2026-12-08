@@ -3,13 +3,24 @@ import { ChatResponse, HealthResponse, ConversationContextState } from '../types
 const RAW_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim();
 const API_BASE = RAW_BASE ? `${RAW_BASE.replace(/\/+$/, '')}/api/v1` : '/api/v1';
 const HEALTH_TIMEOUT_MS = 10000;
-const CHAT_TIMEOUT_MS = 80000;
+const CHAT_TIMEOUT_MS = 95000;
 
-function buildRequestSignal(timeoutMs: number, externalSignal?: AbortSignal): AbortSignal {
-  const timeoutSig = AbortSignal.timeout(timeoutMs);
-  if (!externalSignal) return timeoutSig;
-  if (typeof (AbortSignal as any).any === 'function') {
-    return (AbortSignal as any).any([timeoutSig, externalSignal]);
+function createTimeoutSignal(timeoutMs: number): { signal: AbortSignal; cleanup: () => void } {
+  const anyTimeout = (AbortSignal as unknown as { timeout?: (ms: number) => AbortSignal }).timeout;
+  if (typeof anyTimeout === 'function') {
+    return { signal: anyTimeout(timeoutMs), cleanup: () => {} };
+  }
+  const ctrl = new AbortController();
+  const id = window.setTimeout(() => ctrl.abort(new DOMException('TimeoutError', 'TimeoutError')), timeoutMs);
+  return { signal: ctrl.signal, cleanup: () => window.clearTimeout(id) };
+}
+
+function buildRequestSignal(timeoutMs: number, externalSignal?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
+  const { signal: timeoutSig, cleanup } = createTimeoutSignal(timeoutMs);
+  if (!externalSignal) return { signal: timeoutSig, cleanup };
+  const anyFn = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+  if (typeof anyFn === 'function') {
+    return { signal: anyFn([timeoutSig, externalSignal]), cleanup };
   }
   const controller = new AbortController();
   const onAbort = () => controller.abort(externalSignal.reason);
@@ -19,23 +30,43 @@ function buildRequestSignal(timeoutMs: number, externalSignal?: AbortSignal): Ab
     externalSignal.addEventListener('abort', onAbort, { once: true });
     timeoutSig.addEventListener('abort', () => controller.abort(timeoutSig.reason), { once: true });
   }
-  return controller.signal;
+  return { signal: controller.signal, cleanup };
+}
+
+function extractApiErrorDetail(errorData: unknown, statusCode: number): string {
+  const data = errorData as {
+    detail?: string | { message?: string } | Array<{ msg?: string; loc?: Array<string | number> }>;
+    error?: { message?: string };
+  };
+  if (typeof data?.detail === 'string' && data.detail.trim()) return data.detail;
+  if (Array.isArray(data?.detail) && data.detail.length > 0) {
+    const first = data.detail[0];
+    if (first?.msg) return first.msg;
+  }
+  if (data?.detail && typeof data.detail === 'object' && 'message' in data.detail && data.detail.message) {
+    return data.detail.message;
+  }
+  if (data?.error?.message) return data.error.message;
+  if (statusCode === 503) return 'Retrieval service is busy right now. Please retry in a few seconds.';
+  return `Service returned HTTP ${statusCode}.`;
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {
+  const { signal, cleanup } = createTimeoutSignal(HEALTH_TIMEOUT_MS);
   try {
-    const res = await fetch(`${API_BASE}/health`, {
-      signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
-    });
+    const res = await fetch(`${API_BASE}/health`, { signal });
     if (!res.ok) {
       throw new Error(`Health check returned HTTP ${res.status}`);
     }
     return res.json();
-  } catch (err: any) {
-    if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+  } catch (err: unknown) {
+    const e = err as { name?: string; message?: string };
+    if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
       throw new Error(`Health check timed out after ${HEALTH_TIMEOUT_MS / 1000}s.`);
     }
-    throw new Error(`Backend unavailable at ${API_BASE}/health (${err.message})`);
+    throw new Error(`Backend unavailable (${e?.message || 'network error'})`);
+  } finally {
+    cleanup();
   }
 }
 
@@ -46,6 +77,7 @@ export async function sendChatMessage(
   session_id?: string,
   externalSignal?: AbortSignal
 ): Promise<ChatResponse> {
+  const { signal, cleanup } = buildRequestSignal(CHAT_TIMEOUT_MS, externalSignal);
   try {
     const res = await fetch(`${API_BASE}/chat`, {
       method: 'POST',
@@ -58,33 +90,32 @@ export async function sendChatMessage(
         context_state: context_state || undefined,
         session_id: session_id || undefined,
       }),
-      signal: buildRequestSignal(CHAT_TIMEOUT_MS, externalSignal),
+      signal,
     });
 
     if (!res.ok) {
       const errorData = await res.json().catch(() => ({}));
-      const detail =
-        typeof errorData.detail === 'string'
-          ? errorData.detail
-          : errorData.detail?.message || errorData.error?.message;
-      throw new Error(detail || `Backend returned HTTP ${res.status}`);
+      throw new Error(extractApiErrorDetail(errorData, res.status));
     }
 
     return res.json();
-  } catch (err: any) {
+  } catch (err: unknown) {
     if (externalSignal?.aborted) {
       const cancelErr = new Error('Request cancelled.');
       cancelErr.name = 'AbortError';
       throw cancelErr;
     }
-    if (err.name === 'TimeoutError') {
+    const e = err as { name?: string; message?: string };
+    if (e?.name === 'TimeoutError') {
       throw new Error(
         `Request timed out after ${CHAT_TIMEOUT_MS / 1000}s. The retrieval service may be warming up or busy.`
       );
     }
-    if (err.name === 'AbortError') {
+    if (e?.name === 'AbortError') {
       throw new Error('Request was interrupted before completion.');
     }
-    throw new Error(err.message || 'Failed to connect to backend retrieval service.');
+    throw new Error(e?.message || 'Failed to connect to clinical retrieval service.');
+  } finally {
+    cleanup();
   }
 }

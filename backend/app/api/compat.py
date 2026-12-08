@@ -26,6 +26,12 @@ from app.schemas.api_models import (
     RetrievedEvidenceChunk,
 )
 from app.schemas.generation_models import GenerationSafetyState
+from app.services.extractive_formatter import (
+    _extract_context_preserving_snippet,
+    _extract_extractive_summary,
+    _extract_grounded_warnings,
+    _select_grounded_evidence,
+)
 from app.services.generation_service import (
     BaseGenerationService,
     assess_pre_retrieval_safety,
@@ -69,134 +75,6 @@ def make_compat_error_response(
         },
         headers=headers,
     )
-
-
-def _select_grounded_evidence(
-    evidence: List[RetrievedEvidenceChunk],
-    *,
-    max_chunks: int = 2,
-    min_score: float = 0.35,
-) -> List[RetrievedEvidenceChunk]:
-    """
-    Selects only independently relevant, same-condition clinical chunks that directly support the answer.
-    Prevents unrelated lower-ranked passages (e.g., cross-condition noise at score 0.11) from
-    entering the extractive answer or cited `sources[]`.
-    """
-    if not evidence:
-        return []
-    anchor = evidence[0]
-    if anchor.rerank_score < min_score or not (anchor.text or "").strip():
-        return []
-
-    selected: List[RetrievedEvidenceChunk] = [anchor]
-    seen_cids = {anchor.chunk_id}
-    for chunk in evidence[1:]:
-        if len(selected) >= max_chunks:
-            break
-        if chunk.chunk_id in seen_cids:
-            continue
-        if chunk.parent_source_id != anchor.parent_source_id:
-            continue
-        if chunk.rerank_score < min_score:
-            continue
-        if not (chunk.text or "").strip():
-            continue
-        selected.append(chunk)
-        seen_cids.add(chunk.chunk_id)
-    return selected
-
-
-_HIGH_URGENCY_MARKER_RE = re.compile(r"\b(immediate\s+action\s+required|call\s+999|go\s+to\s+a&e)\b", re.IGNORECASE)
-_MODERATE_URGENCY_MARKER_RE = re.compile(r"\b(urgent\s+advice|call\s+111)\b", re.IGNORECASE)
-
-
-def _extract_context_preserving_snippet(raw_text: str, max_chars: int = 1500) -> Optional[str]:
-    """
-    Preserves complete clinical sections and bullet items verbatim from retrieved NHS passages.
-    If an actionable warning/urgent section cannot fit without truncation, returns None so caller
-    abstains rather than silently dropping safety-critical context.
-    """
-    lines = [ln.strip() for ln in re.split(r"\n+", raw_text.strip()) if ln.strip()]
-    preserved = "\n".join(lines)
-    if not preserved:
-        return None
-    if len(preserved) <= max_chars:
-        return preserved
-
-    # Oversized passage: never drop an urgent/immediate-action section cleanly.
-    if _HIGH_URGENCY_MARKER_RE.search(preserved) or _MODERATE_URGENCY_MARKER_RE.search(preserved):
-        return None
-
-    picked: List[str] = []
-    total = 0
-    for ln in lines:
-        sep = 1 if picked else 0
-        if total + sep + len(ln) <= max_chars:
-            picked.append(ln)
-            total += sep + len(ln)
-        else:
-            break
-    if not picked:
-        return None
-    return "\n".join(picked)
-
-
-def _extract_extractive_summary(selected_evidence: List[RetrievedEvidenceChunk]) -> Optional[str]:
-    """
-    Constructs a strictly extractive evidence summary verbatim from selected, relevance-verified NHS
-    passages without invoking an external LLM or fabricating medical claims.
-    Returns None if any selected passage cannot preserve its complete actionable sections safely.
-    """
-    excerpts: List[str] = []
-    for idx, chunk in enumerate(selected_evidence, start=1):
-        raw_text = (chunk.text or "").strip()
-        if not raw_text:
-            continue
-        snippet = _extract_context_preserving_snippet(raw_text)
-        if snippet is None:
-            return None
-        excerpts.append(f"[{idx}] {chunk.source_title} ({chunk.chunk_id}):\n{snippet}")
-    return "\n\n".join(excerpts) if excerpts else None
-
-
-def _extract_grounded_warnings(
-    selected_evidence: List[RetrievedEvidenceChunk],
-) -> List[Dict[str, Any]]:
-    """
-    Extracts structured `warning_signs[]` strictly from explicit clinical escalation sections
-    present in the selected NHS passages, preserving conditional escalation wording verbatim.
-    """
-    warning_signs: List[Dict[str, Any]] = []
-    seen_desc = set()
-
-    for chunk in selected_evidence:
-        lines = [ln.strip() for ln in re.split(r"\n+", (chunk.text or "").strip()) if ln.strip()]
-
-        active_heading: Optional[str] = None
-        section_items: List[str] = []
-
-        def _flush_section() -> None:
-            nonlocal active_heading, section_items
-            if active_heading:
-                combined = active_heading if not section_items else f"{active_heading} {'; '.join(section_items)}"
-                if combined not in seen_desc:
-                    seen_desc.add(combined)
-                    warning_signs.append({"description": combined, "severity": None})
-            active_heading = None
-            section_items = []
-
-        for ln in lines:
-            if _HIGH_URGENCY_MARKER_RE.search(ln) or _MODERATE_URGENCY_MARKER_RE.search(ln):
-                _flush_section()
-                active_heading = ln
-            elif active_heading is not None:
-                if ln.startswith(("Find your nearest", "Information:", "Do not drive")):
-                    _flush_section()
-                else:
-                    section_items.append(ln)
-        _flush_section()
-
-    return warning_signs
 
 
 def _determine_query_urgency_level(
@@ -525,6 +403,28 @@ async def compat_query(
                 code="service_unavailable",
                 message="The knowledge retrieval service is temporarily unavailable. Please try again later.",
             )
+
+        # Fast-path out-of-corpus / underspecified queries before running neural retrieval (§7)
+        if qu_result.intent_category in (
+            QueryIntentCategory.UNSUPPORTED_ACTIVE_CORPUS,
+            QueryIntentCategory.UNDERSPECIFIED_AMBIGUOUS,
+        ):
+            hint = None
+            if qu_result.clarification_question is not None:
+                hint = (
+                    qu_result.clarification_question.question_text_bn
+                    if response_language == "bn"
+                    else qu_result.clarification_question.question_text_en
+                )
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content=_build_insufficient_evidence_payload(
+                    request_id=request_id,
+                    response_language=response_language,
+                    clarification_hint=hint,
+                ),
+            )
+
         _norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_message, top_k=5)
     except HTTPException as exc:
         if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:

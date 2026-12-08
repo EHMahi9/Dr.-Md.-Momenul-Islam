@@ -136,5 +136,66 @@ async def test_v1_chat_safety_and_emergency_bypass_retrieval_resolver():
             assert jok["next_action"] == "ANSWER"
             assert jok["evidence_count"] == 1
             assert jok["evidence"][0]["chunk_id"] == "DOC-NHS-005-HYB-001"
+            assert jok["generation_result"]["citations"][0]["chunk_id"] == "DOC-NHS-005-HYB-001"
+            assert "cool or lukewarm running water" in jok["generation_result"]["answer"].lower()
+            assert "disabled" in jok["synthetic_answer"].lower()
+
+            # 5. Apostrophe/contraction red flags trigger EMERGENCY without touching retrieval
+            app.dependency_overrides[get_retrieval_service] = _forbidden_resolver
+            for emerg_msg in ("I can't breathe", "My father’s bleeding won’t stop"):
+                r_c = await client.post("/api/v1/chat", json={"message": emerg_msg, "preferred_language": "en"})
+                assert r_c.status_code == 200
+                jc = r_c.json()
+                assert jc["next_action"] == "EMERGENCY"
+                assert jc["query_understanding"]["is_emergency"] is True
+
+            # 6. Turn-1 ambiguous & unsupported queries abstain/clarify without invoking retrieval.retrieve()
+            app.dependency_overrides[get_retrieval_service] = lambda: _FailingIfCalledRetrieval()
+            r_amb = await client.post("/api/v1/chat", json={"message": "amar paye betha, ki korbo?", "preferred_language": "bn"})
+            assert r_amb.status_code == 200
+            jamb = r_amb.json()
+            assert jamb["next_action"] == "CLARIFY"
+            assert jamb["evidence_count"] == 0
+
+            r_unsup = await client.post("/api/v1/chat", json={"message": "What are the symptoms of diabetes?", "preferred_language": "en"})
+            assert r_unsup.status_code == 200
+            juns = r_unsup.json()
+            assert juns["next_action"] == "ABSTAIN"
+            assert juns["evidence_count"] == 0
+
+            # 7. Negated chest pain is NOT falsely classified as emergency
+            app.dependency_overrides[get_retrieval_service] = lambda: _StubSafeRetrieval()
+            r_neg = await client.post(
+                "/api/v1/chat",
+                json={"message": "I have no chest pain, how do I treat a minor burn?", "preferred_language": "en"},
+            )
+            assert r_neg.status_code == 200
+            jneg = r_neg.json()
+            assert jneg["query_understanding"]["is_emergency"] is False
+            assert jneg["next_action"] == "ANSWER"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_negation_educational_and_injury_attribute_fixes():
+    from app.schemas.generation_models import GenerationSafetyState
+    from app.services.conversation_state_service import get_conversation_state_service
+    from app.services.generation_service import GroundedGenerationService, DisabledLLMProvider
+    from app.services.query_understanding_service import get_query_understanding_service
+
+    conv = get_conversation_state_service()
+    attrs = conv.extract_attributes("General ache without any injury")
+    assert attrs["precipitating_event"] == "spontaneous / no injury"
+    assert "no trauma / injury reported" in attrs["relevant_negatives"]
+
+    qu = get_query_understanding_service()
+    qu_edu = qu.analyze_query("What is a stroke?")
+    assert qu_edu.is_emergency is False
+
+    qu_neg = qu.analyze_query("I have no chest pain and no shortness of breath")
+    assert qu_neg.is_emergency is False
+
+    gen = GroundedGenerationService(provider=DisabledLLMProvider())
+    assert gen.assess_safety("What is a stroke?", []) == GenerationSafetyState.UNSUPPORTED_TOPIC
+    assert gen.assess_safety("I have no chest pain", [_StubSafeRetrieval().retrieve("burn")[1][0]]) == GenerationSafetyState.SAFE_INFORMATIONAL
+

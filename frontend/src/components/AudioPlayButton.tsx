@@ -1,11 +1,14 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, Pause, Play, RotateCcw, ShieldCheck, Volume2 } from 'lucide-react';
 import {
   SYNTHETIC_TRIBUTE_LABEL,
   VoiceCadence,
   VoiceTier,
+  clearActiveAudio,
+  clipSpeakableText,
   hasBengaliScript,
   isVoiceCached,
+  registerActiveAudio,
   synthesizeVoiceUrl,
 } from '../services/voiceClient';
 
@@ -13,6 +16,7 @@ export interface AudioPlayButtonProps {
   text: string;
   cadence?: VoiceCadence;
   variant?: 'compact' | 'block';
+  voiceOnline?: boolean;
   className?: string;
 }
 
@@ -27,6 +31,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
   text,
   cadence = 'calm_advisory',
   variant = 'block',
+  voiceOnline = true,
   className = '',
 }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -42,7 +47,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
   const [engineLabel, setEngineLabel] = useState<string | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
 
-  const cleanText = text.trim();
+  const { text: cleanText, truncated } = useMemo(() => clipSpeakableText(text, 750), [text]);
   const hasText = cleanText.length > 0;
   const isBangla = hasBengaliScript(cleanText);
   const activeKey = `${tier}::${cadence}::${cleanText}`;
@@ -56,6 +61,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
       if (audio) {
         audio.pause();
         audio.src = '';
+        clearActiveAudio(audio);
       }
     };
   }, []);
@@ -80,6 +86,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
     if (audio) {
       audio.pause();
       audio.src = '';
+      clearActiveAudio(audio);
     }
     audioRef.current = null;
     loadedKeyRef.current = null;
@@ -102,7 +109,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
     setError(null);
 
     const res = await synthesizeVoiceUrl(cleanText, cadence, tier, { signal: ctrl.signal });
-    if (!mountedRef.current) throw new Error('unmounted');
+    if (!mountedRef.current || ctrl.signal.aborted) throw new Error('unmounted');
 
     loadedKeyRef.current = activeKey;
     setEngineLabel(res.engineName);
@@ -120,12 +127,14 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
       if (mountedRef.current && Number.isFinite(audio.duration)) setDuration(audio.duration);
     });
     audio.addEventListener('ended', () => {
+      clearActiveAudio(audio);
       if (mountedRef.current) {
         setState('idle');
         setProgress(0);
       }
     });
     audio.addEventListener('error', () => {
+      clearActiveAudio(audio);
       if (mountedRef.current) {
         setState('error');
         setError('Playback failed in this browser.');
@@ -137,6 +146,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
   }, [activeKey, cleanText, cadence, tier]);
 
   const handlePlayPause = useCallback(async () => {
+    if (!voiceOnline) return;
     try {
       if (state === 'playing') {
         audioRef.current?.pause();
@@ -144,6 +154,12 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
         return;
       }
       const audio = await ensureAudio();
+      registerActiveAudio(audio, () => {
+        if (mountedRef.current) {
+          setState('idle');
+          setProgress(0);
+        }
+      });
       if (audio.paused && audio.currentTime > 0 && !audio.ended) {
         await audio.play();
         setState('playing');
@@ -158,11 +174,18 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
       setState('error');
       setError(e?.message || 'Unable to synthesize voice tribute right now.');
     }
-  }, [state, ensureAudio]);
+  }, [state, ensureAudio, voiceOnline]);
 
   const handleRestart = useCallback(async () => {
+    if (!voiceOnline) return;
     try {
       const audio = await ensureAudio();
+      registerActiveAudio(audio, () => {
+        if (mountedRef.current) {
+          setState('idle');
+          setProgress(0);
+        }
+      });
       audio.currentTime = 0;
       await audio.play();
       setState('playing');
@@ -172,13 +195,15 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
       setState('error');
       setError(e?.message || 'Unable to synthesize voice tribute right now.');
     }
-  }, [ensureAudio]);
+  }, [ensureAudio, voiceOnline]);
 
   const handleStop = useCallback(() => {
+    abortRef.current?.abort();
     const audio = audioRef.current;
     if (audio) {
       audio.pause();
       audio.currentTime = 0;
+      clearActiveAudio(audio);
     }
     setState('idle');
     setProgress(0);
@@ -196,7 +221,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
         <button
           type="button"
           onClick={handlePlayPause}
-          disabled={isLoading}
+          disabled={!voiceOnline || isLoading}
           aria-label={isPlaying ? 'Pause spoken response' : 'Play spoken response'}
           title={SYNTHETIC_TRIBUTE_LABEL}
           className={`${ICON_BTN} w-8 h-8 bg-teal-50 dark:bg-teal-950/50 border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-200 hover:bg-teal-100 dark:hover:bg-teal-900/60`}
@@ -226,7 +251,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
         <button
           type="button"
           onClick={handlePlayPause}
-          disabled={isLoading}
+          disabled={!voiceOnline || isLoading}
           aria-label={isPlaying ? 'Pause spoken response' : 'Play spoken response'}
           className={`${ICON_BTN} w-9 h-9 bg-white dark:bg-slate-900 border-teal-300 dark:border-teal-700 text-teal-800 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-950 shadow-sm flex-shrink-0`}
         >
@@ -244,16 +269,19 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
             <span className="flex items-center gap-1.5 text-xs font-semibold text-teal-900 dark:text-teal-200">
               <Volume2 className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400 flex-shrink-0" />
               <span>
-                {isLoading
-                  ? `Synthesizing Father voice (${elapsedSec}s)…`
-                  : isPlaying
-                    ? 'Speaking (AI Voice Tribute)…'
-                    : state === 'paused'
-                      ? 'Paused'
-                      : 'Listen in Father Voice Tribute'}
+                {!voiceOnline
+                  ? 'Voice Sidecar Offline (Text Mode Active)'
+                  : isLoading
+                    ? `Synthesizing Father voice (${elapsedSec}s)…`
+                    : isPlaying
+                      ? 'Speaking (AI Voice Tribute)…'
+                      : state === 'paused'
+                        ? 'Paused'
+                        : 'Listen in Father Voice Tribute'}
               </span>
             </span>
             <span className="text-[10px] font-mono text-stone-500 dark:text-slate-400 flex-shrink-0">
+              {truncated ? 'concise excerpt · ' : ''}
               {engineLabel ? `${engineLabel} · ` : ''}
               {duration > 0 ? `${duration.toFixed(1)}s` : cached ? 'cached' : '24 kHz'}
             </span>
@@ -284,7 +312,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
           <button
             type="button"
             onClick={handleRestart}
-            disabled={isLoading}
+            disabled={!voiceOnline || isLoading}
             aria-label="Restart spoken response"
             className={`${ICON_BTN} w-7 h-7 bg-white dark:bg-slate-900 border-stone-200 dark:border-slate-700 text-stone-500 dark:text-slate-300 hover:bg-stone-100 dark:hover:bg-slate-800`}
           >

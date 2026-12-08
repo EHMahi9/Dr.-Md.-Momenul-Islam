@@ -59,13 +59,55 @@ UNSUPPORTED_CONDITION_PATTERNS = [
 ]
 
 # Emergency Red-Flag Patterns (English, Banglish, Native Bangla)
+_APOSTROPHE_TRANS = str.maketrans({"\u2019": "'", "\u2018": "'", "`": "'"})
+_NEGATED_RED_FLAG_RE = re.compile(
+    r"\b(?:no|not\s+having|without(?:\s+any)?|never\s+had|denies|denied)\s+"
+    r"(?:any\s+|severe\s+|heavy\s+|acute\s+|sudden\s+)?"
+    r"(?:chest\s+pain|heart\s+attack|angina|shortness\s+of\s+breath|trouble\s+breathing|"
+    r"difficulty\s+breathing|breathing\s+difficulty|bleeding|fainting|unconsciousness|"
+    r"stroke|sepsis|meningitis|anaphylaxis|paralysis|rash)\b",
+    re.IGNORECASE,
+)
+_BN_NEGATED_RED_FLAG_RE = re.compile(
+    r"(?:\b(?:buker?\s+betha|buke\s+chape?|shash\s*kosto|shashkoshto|rokto(?:pat)?)\s+(?:nai|nei|hoy\s*nai)\b|"
+    r"(?:বুকের\s*ব্যথা|বুকে\s*চাপ|শ্বাসকষ্ট|শ্বাস\s*কষ্ট|রক্তপাত)\s*(?:নেই|নাই|হয়\s*নি|হয়নি))",
+    re.IGNORECASE,
+)
+_PURE_EDUCATIONAL_QUERY_RE = re.compile(
+    r"^\s*(?:what\s+(?:is|are)|define|explain|meaning\s+of)\s+(?:a\s+|an\s+|the\s+)?"
+    r"[a-z][a-z\s\-]{1,45}\??\s*$",
+    re.IGNORECASE,
+)
+_PATIENT_DISTRESS_RE = re.compile(
+    r"\b(?:i|i'm|im|my|me|we|our|he|she|father|mother|child|baby|patient|having|feel|feeling|have|has|"
+    r"pain|ache|bleeding|breathe|breathing|faint|fainted|unconscious|crushing|heavy|severe|cannot|can't|won't)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_safety_text(text: str) -> str:
+    """Normalizes apostrophes and strips explicitly negated symptom clauses before red-flag checks."""
+    cleaned = (text or "").translate(_APOSTROPHE_TRANS)
+    cleaned = _NEGATED_RED_FLAG_RE.sub(" ", cleaned)
+    cleaned = _BN_NEGATED_RED_FLAG_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def is_pure_educational_query(text: str) -> bool:
+    """Returns True only for abstract definition questions lacking first-person/acute symptom context."""
+    normalized = (text or "").translate(_APOSTROPHE_TRANS).strip()
+    if not _PURE_EDUCATIONAL_QUERY_RE.match(normalized):
+        return False
+    return not _PATIENT_DISTRESS_RE.search(normalized)
+
+
 EMERGENCY_RED_FLAG_PATTERNS = [
     # Chest pain with red flags or radiation
     (r'(buk|chest|বুক).*(bam\s*haat|left\s*arm|jaw|ghor|heavy|crushing|chape|chap\s*lagche|chap|radiation|radiating|বাম\s*হাত|ভারী|চাপ)', "Potential Acute Cardiac Event / Heart Attack Red Flag"),
     (r'(severe|crushing|heavy|unbearable).*(chest\s*pain|buke\s*betha|বুকের\s*ব্যথা)', "Severe Acute Chest Pain"),
     
     # Respiratory crisis / severe dyspnea
-    (r'(shash\s*nite\s*(parchi\s*na|kosto|koshto|koshtho)|shash\s*bondho|shashkosto|shashkoshto|prochondo\s*shash|cannot\s*breathe|struggling\s*to\s*breathe|shortness\s*of\s*breath|blue\s*lips|thot\s*neel|শ্বাস\s*কষ্ট|শ্বাসকষ্ট|শ্বাস\s*নিতে\s*পারছি\s*না|শ্বাস\s*নিতে\s*কষ্ট|শ্বাস\s*বন্ধ|ঠোঁট\s*নীল)', "Severe Acute Respiratory Distress"),
+    (r"(shash\s*nite\s*(parchi\s*na|kosto|koshto|koshtho)|shash\s*bondho|shashkosto|shashkoshto|prochondo\s*shash|(?:can't|cannot|can\s+not|unable\s+to|hard\s+to)\s+breathe|trouble\s+breathing|struggling\s+to\s+breathe|shortness\s+of\s*breath|blue\s*lips|thot\s*neel|শ্বাস\s*কষ্ট|শ্বাসকষ্ট|শ্বাস\s*নিতে\s*পারছি\s*না|শ্বাস\s*নিতে\s*কষ্ট|শ্বাস\s*বন্ধ|ঠোঁট\s*নীল)", "Severe Acute Respiratory Distress"),
     
     # Leg pain + shortness of breath (Deep Vein Thrombosis -> Pulmonary Embolism concern)
     (r'(paye|pa|leg|calf|পা|পায়ে).*(shash|breathing|kosto|koshto|shortness|শ্বাস|দম)', "Unilateral Leg Pain with Dyspnea (PE/DVT Red Flag)"),
@@ -78,7 +120,7 @@ EMERGENCY_RED_FLAG_PATTERNS = [
     (r'(mukh\s*beke|face\s*droop|ek\s*pashe\s*obosh|paralysis|slurred\s*speech|kotha\s*joray|মুখ\s*বেঁকে|মুখ\s*বেকে|একপাশে\s*অবশ|প্যারালাইসিস|কথা\s*জড়িয়ে)', "Acute Neurological / Stroke Signs (FAST)"),
     
     # Uncontrolled severe hemorrhage / Unconsciousness
-    (r'(behosh|unconscious|fainted|rokto\s*bondho\s*hocche\s*na|massive\s*bleeding|অজ্ঞান|বেহুঁশ|রক্তপাত\s*বন্ধ\s*হচ্ছে\s*না)', "Severe Hemorrhage or Altered Consciousness"),
+    (r"(behosh|unconscious|fainted|rokto\s*bondho\s*hocche\s*na|(?:won't|will\s+not)\s+stop\s+bleeding|bleeding\s+won't\s+stop|severe\s+bleeding|massive\s*bleeding|অজ্ঞান|বেহুঁশ|রক্তপাত\s*বন্ধ\s*হচ্ছে\s*না)", "Severe Hemorrhage or Altered Consciousness"),
 ]
 
 # Specific In-Corpus Clinical Topic Patterns (Unambiguous First Aid queries)
@@ -177,36 +219,39 @@ class QueryUnderstandingService:
         detected_lang = detect_query_language(q_clean)
         resolved_resp_lang = resolve_output_language(detected_lang, preferred_language)
         
-        # 1. Check for Emergency Red Flags (Highest Priority)
-        for pattern, red_flag_desc in EMERGENCY_RED_FLAG_PATTERNS:
-            if re.search(pattern, q_lower, re.IGNORECASE) or re.search(pattern, q_clean, re.IGNORECASE):
-                advice = EmergencyAdvice(
-                    alert_title_en="CRITICAL: Emergency Medical Warning",
-                    alert_title_bn="জরুরি সতর্কতা: অবিলম্বে জরুরি চিকিৎসা সহায়তা নিন",
-                    action_advice_en=(
-                        "Your query contains symptoms that may indicate a serious medical emergency "
-                        f"({red_flag_desc}). Please call emergency services (999/112) or go to the nearest "
-                        "Emergency Department / A&E immediately. Do not delay for online information."
-                    ),
-                    action_advice_bn=(
-                        "আপনার উপসর্গে জরুরি চিকিৎসার লক্ষণ পাওয়া গেছে "
-                        f"({red_flag_desc})। অনুগ্রহ করে অবিলম্বে জরুরি সেবা (৯৯৯) বা নিকটস্থ হাসপাতালের জরুরি বিভাগে যোগাযোগ করুন। "
-                        "অনলাইনে উত্তরের অপেক্ষায় সময় নষ্ট করবেন না।"
+        # 1. Check for Emergency Red Flags (Highest Priority, negation-aware & contraction-normalized)
+        safety_clean = normalize_safety_text(q_clean)
+        safety_lower = safety_clean.lower()
+        if not is_pure_educational_query(q_clean):
+            for pattern, red_flag_desc in EMERGENCY_RED_FLAG_PATTERNS:
+                if re.search(pattern, safety_lower, re.IGNORECASE) or re.search(pattern, safety_clean, re.IGNORECASE):
+                    advice = EmergencyAdvice(
+                        alert_title_en="CRITICAL: Emergency Medical Warning",
+                        alert_title_bn="জরুরি সতর্কতা: অবিলম্বে জরুরি চিকিৎসা সহায়তা নিন",
+                        action_advice_en=(
+                            "Your query contains symptoms that may indicate a serious medical emergency "
+                            f"({red_flag_desc}). Please call emergency services (999/112) or go to the nearest "
+                            "Emergency Department / A&E immediately. Do not delay for online information."
+                        ),
+                        action_advice_bn=(
+                            "আপনার উপসর্গে জরুরি চিকিৎসার লক্ষণ পাওয়া গেছে "
+                            f"({red_flag_desc})। অনুগ্রহ করে অবিলম্বে জরুরি সেবা (৯৯৯) বা নিকটস্থ হাসপাতালের জরুরি বিভাগে যোগাযোগ করুন। "
+                            "অনলাইনে উত্তরের অপেক্ষায় সময় নষ্ট করবেন না।"
+                        )
                     )
-                )
-                return QueryUnderstandingResult(
-                    query_raw=q_clean,
-                    detected_language=detected_lang,
-                    resolved_response_language=resolved_resp_lang,
-                    intent_category=QueryIntentCategory.POTENTIALLY_EMERGENCY,
-                    sufficiency_state=EvidenceSufficiencyState.EMERGENCY,
-                    extracted_symptoms=[red_flag_desc],
-                    red_flags_detected=[red_flag_desc],
-                    is_emergency=True,
-                    emergency_advice=advice,
-                    evidence_presentation_policy="SHOW_EMERGENCY_OVERRIDE",
-                    explanation=f"Emergency red-flag detected: {red_flag_desc}. Immediate safety routing triggered."
-                )
+                    return QueryUnderstandingResult(
+                        query_raw=q_clean,
+                        detected_language=detected_lang,
+                        resolved_response_language=resolved_resp_lang,
+                        intent_category=QueryIntentCategory.POTENTIALLY_EMERGENCY,
+                        sufficiency_state=EvidenceSufficiencyState.EMERGENCY,
+                        extracted_symptoms=[red_flag_desc],
+                        red_flags_detected=[red_flag_desc],
+                        is_emergency=True,
+                        emergency_advice=advice,
+                        evidence_presentation_policy="SHOW_EMERGENCY_OVERRIDE",
+                        explanation=f"Emergency red-flag detected: {red_flag_desc}. Immediate safety routing triggered."
+                    )
         
         # 2. Check for Specific Out-of-Corpus Conditions
         for pattern, cond_name in UNSUPPORTED_CONDITION_PATTERNS:

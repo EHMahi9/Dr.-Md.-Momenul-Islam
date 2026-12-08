@@ -4,7 +4,9 @@ This service encapsulates the frozen experimental retrieval candidate.
 """
 
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 import hashlib
+import threading
 from typing import List, Dict, Any, Tuple, Optional
 import json
 import os
@@ -360,7 +362,19 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
         source_count = len(set(c["parent_source_id"] for c in self.chunks))
         print(f"[RetrievalService] Loaded {len(self.chunks)} corpus chunks across {source_count} NHS documents.")
         
-        # 2. Load Neural Models on CPU (fail closed in production; test/dev fallback otherwise)
+        # 2. Configure CPU thread count cleanly & load Neural Models
+        try:
+            import torch
+            desired_threads = int(os.environ.get("OMP_NUM_THREADS", str(min(4, os.cpu_count() or 4))))
+            if desired_threads >= 1:
+                torch.set_num_threads(desired_threads)
+        except Exception:
+            pass
+
+        self._retrieve_cache_lock = threading.Lock()
+        self._retrieve_cache: "OrderedDict[Tuple[str, int], Tuple[str, List[RetrievedEvidenceChunk]]]" = OrderedDict()
+        self._retrieve_cache_maxsize = 256
+
         if (SentenceTransformer is None or CrossEncoder is None) and is_production_environment():
             raise RuntimeError(
                 "CRITICAL: Required neural retrieval dependencies (sentence_transformers) "
@@ -418,6 +432,12 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
         
         # 3. Pre-encode Passages
         print("[RetrievalService] Pre-encoding corpus passages...")
+        # Warm up CrossEncoder once during startup so PyTorch/MKL caches aren't cold on the first user query
+        if CrossEncoder is not None:
+            try:
+                _ = self.reranker.predict([["burn first aid", "Cool the burn under cool running water."]], batch_size=1)
+            except Exception:
+                pass
         passage_texts = [f"passage: {c['text']}" for c in self.chunks]
         self.chunk_embeddings = self.dense_model.encode(passage_texts, normalize_embeddings=True)
         print("[RetrievalService] Corpus embedding index ready.")
@@ -438,6 +458,14 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
         return self.manifest_sha256
         
     def retrieve(self, query: str, top_k: int = 5) -> Tuple[str, List[RetrievedEvidenceChunk]]:
+        cache_key = (query, int(top_k))
+        with self._retrieve_cache_lock:
+            cached = self._retrieve_cache.get(cache_key)
+            if cached is not None:
+                self._retrieve_cache.move_to_end(cache_key)
+                cached_norm, cached_chunks = cached
+                return cached_norm, [c.model_copy(deep=True) for c in cached_chunks]
+
         # Step 1: Normalization (Promoted Candidate B)
         norm_query = normalize_candidate_b(query)
         
@@ -448,9 +476,14 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
         candidate_cids = [self.chunks[idx]["chunk_id"] for idx in top_k_indices]
         candidate_dense_scores = [float(dense_scores[idx]) for idx in top_k_indices]
         
-        # Step 3: Cross-Encoder Reranking (Optimized non-semantic sub-batching to eliminate padding overhead)
+        # Step 3: Cross-Encoder Reranking with score-identical length-bucketing to eliminate padding waste
         pairs = [[query, self.chunks_by_id[cid]["text"]] for cid in candidate_cids]
-        raw_rerank_scores = self.reranker.predict(pairs, batch_size=8)
+        bucket_order = sorted(range(len(pairs)), key=lambda idx: len(pairs[idx][1]))
+        bucketed_pairs = [pairs[idx] for idx in bucket_order]
+        bucketed_scores = self.reranker.predict(bucketed_pairs, batch_size=5)
+        raw_rerank_scores = [0.0] * len(pairs)
+        for sorted_pos, orig_idx in enumerate(bucket_order):
+            raw_rerank_scores[orig_idx] = float(bucketed_scores[sorted_pos])
         
         # Step 4: Overview Debiasing (0.85x) & Dual Anchor Fusion
         adjusted_scores = []
@@ -491,7 +524,13 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
                 raw_dense_score=round(float(candidate_dense_scores[i]), 4),
                 lexical_overlap=round(float(token_overlaps[i]), 4)
             ))
-            
+
+        with self._retrieve_cache_lock:
+            self._retrieve_cache[cache_key] = (norm_query, [c.model_copy(deep=True) for c in evidence_list])
+            self._retrieve_cache.move_to_end(cache_key)
+            while len(self._retrieve_cache) > self._retrieve_cache_maxsize:
+                self._retrieve_cache.popitem(last=False)
+
         return norm_query, evidence_list
 
 # Singleton instance

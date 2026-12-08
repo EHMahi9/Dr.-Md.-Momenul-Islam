@@ -34,6 +34,80 @@ export interface VoiceSynthesisResult {
   durationSec?: number;
 }
 
+let activeAudioEl: HTMLAudioElement | null = null;
+let activeAudioStopCb: (() => void) | null = null;
+
+export function registerActiveAudio(audio: HTMLAudioElement, onForcedStop: () => void): void {
+  if (activeAudioEl && activeAudioEl !== audio) {
+    try {
+      activeAudioEl.pause();
+      activeAudioEl.currentTime = 0;
+    } catch {
+      // ignore media state errors
+    }
+    try {
+      activeAudioStopCb?.();
+    } catch {
+      // ignore callback errors
+    }
+  }
+  activeAudioEl = audio;
+  activeAudioStopCb = onForcedStop;
+}
+
+export function clearActiveAudio(audio?: HTMLAudioElement | null): void {
+  if (!audio || activeAudioEl === audio) {
+    activeAudioEl = null;
+    activeAudioStopCb = null;
+  }
+}
+
+export function stopAllVoiceAudio(): void {
+  if (activeAudioEl) {
+    try {
+      activeAudioEl.pause();
+      activeAudioEl.currentTime = 0;
+    } catch {
+      // ignore media state errors
+    }
+  }
+  try {
+    activeAudioStopCb?.();
+  } catch {
+    // ignore callback errors
+  }
+  activeAudioEl = null;
+  activeAudioStopCb = null;
+}
+
+export function clipSpeakableText(
+  raw: string,
+  maxChars: number = 750
+): { text: string; truncated: boolean } {
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  if (!clean) return { text: '', truncated: false };
+  if (clean.length <= maxChars) return { text: clean, truncated: false };
+
+  const slice = clean.slice(0, maxChars);
+  const minBoundary = Math.floor(maxChars * 0.5);
+  let cutIdx = -1;
+  for (let i = slice.length - 1; i >= minBoundary; i -= 1) {
+    const ch = slice[i];
+    if ((ch === '.' || ch === '!' || ch === '?' || ch === '।') && (i === slice.length - 1 || slice[i + 1] === ' ')) {
+      cutIdx = i + 1;
+      break;
+    }
+  }
+  if (cutIdx < 0) {
+    const lastSpace = slice.lastIndexOf(' ');
+    cutIdx = lastSpace >= minBoundary ? lastSpace : maxChars;
+  }
+  return {
+    text: slice.slice(0, cutIdx).trim(),
+    truncated: true,
+  };
+}
+
 const RAW_VOICE_ENV = (import.meta.env.VITE_VOICE_API_BASE_URL || '').trim();
 const RAW_API_ENV = (import.meta.env.VITE_API_BASE_URL || '').trim();
 
@@ -78,26 +152,37 @@ function rememberResult(key: string, value: VoiceSynthesisResult): void {
 }
 
 export function clearVoiceCache(): void {
+  stopAllVoiceAudio();
   urlCache.forEach((v) => URL.revokeObjectURL(v.url));
   urlCache.clear();
 }
 
-function buildSignal(timeoutMs: number, externalSignal?: AbortSignal): AbortSignal {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  if (!externalSignal) return timeoutSignal;
-  const anyFn = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
-  if (typeof anyFn === 'function') {
-    return anyFn([timeoutSignal, externalSignal]);
+function createTimeoutSignal(timeoutMs: number): { signal: AbortSignal; cleanup: () => void } {
+  const anyTimeout = (AbortSignal as unknown as { timeout?: (ms: number) => AbortSignal }).timeout;
+  if (typeof anyTimeout === 'function') {
+    return { signal: anyTimeout(timeoutMs), cleanup: () => {} };
   }
   const ctrl = new AbortController();
-  const abort = () => ctrl.abort();
+  const id = window.setTimeout(() => ctrl.abort(new DOMException('TimeoutError', 'TimeoutError')), timeoutMs);
+  return { signal: ctrl.signal, cleanup: () => window.clearTimeout(id) };
+}
+
+function buildSignal(timeoutMs: number, externalSignal?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
+  const { signal: timeoutSignal, cleanup } = createTimeoutSignal(timeoutMs);
+  if (!externalSignal) return { signal: timeoutSignal, cleanup };
+  const anyFn = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+  if (typeof anyFn === 'function') {
+    return { signal: anyFn([timeoutSignal, externalSignal]), cleanup };
+  }
+  const ctrl = new AbortController();
+  const abort = () => ctrl.abort(externalSignal.aborted ? externalSignal.reason : timeoutSignal.reason);
   if (externalSignal.aborted) {
-    ctrl.abort();
-    return ctrl.signal;
+    ctrl.abort(externalSignal.reason);
+    return { signal: ctrl.signal, cleanup };
   }
   externalSignal.addEventListener('abort', abort, { once: true });
   timeoutSignal.addEventListener('abort', abort, { once: true });
-  return ctrl.signal;
+  return { signal: ctrl.signal, cleanup };
 }
 
 function assertSyntheticAttribution(res: Response): void {
@@ -110,10 +195,9 @@ function assertSyntheticAttribution(res: Response): void {
 }
 
 export async function fetchVoiceHealth(): Promise<VoiceHealth> {
+  const { signal, cleanup } = createTimeoutSignal(HEALTH_TIMEOUT_MS);
   try {
-    const res = await fetch(`${VOICE_BASE}/health`, {
-      signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
-    });
+    const res = await fetch(`${VOICE_BASE}/health`, { signal });
     if (!res.ok) throw new Error(`Voice service health returned HTTP ${res.status}`);
     return (await res.json()) as VoiceHealth;
   } catch (err: unknown) {
@@ -122,6 +206,8 @@ export async function fetchVoiceHealth(): Promise<VoiceHealth> {
       throw new Error(`Voice service timed out after ${HEALTH_TIMEOUT_MS / 1000}s.`);
     }
     throw new Error(`Voice service unavailable (${e?.message ?? String(err)})`);
+  } finally {
+    cleanup();
   }
 }
 
@@ -142,26 +228,31 @@ export async function fetchPrototypeAudioUrl(
   const hit = urlCache.get(key);
   if (hit) return hit.url;
 
-  const res = await fetch(`${VOICE_BASE}/prototype/audio/${encodeURIComponent(filename)}`, {
-    signal: buildSignal(20000, externalSignal),
-  });
-  if (!res.ok) throw new Error(`Audio clip unavailable (HTTP ${res.status}).`);
+  const { signal, cleanup } = buildSignal(20000, externalSignal);
+  try {
+    const res = await fetch(`${VOICE_BASE}/prototype/audio/${encodeURIComponent(filename)}`, {
+      signal,
+    });
+    if (!res.ok) throw new Error(`Audio clip unavailable (HTTP ${res.status}).`);
 
-  if (kind === 'synthetic') {
-    assertSyntheticAttribution(res);
-  } else if (res.headers.get('x-voice-provenance') !== AUTHENTIC_ORIGINAL_HEADER) {
-    throw new Error('Authentic interview provenance header missing.');
+    if (kind === 'synthetic') {
+      assertSyntheticAttribution(res);
+    } else if (res.headers.get('x-voice-provenance') !== AUTHENTIC_ORIGINAL_HEADER) {
+      throw new Error('Authentic interview provenance header missing.');
+    }
+
+    const blob = await res.blob();
+    if (blob.size < 1024) throw new Error('Audio clip payload was empty.');
+    const objectUrl = URL.createObjectURL(blob);
+    rememberResult(key, {
+      url: objectUrl,
+      engineName: kind === 'original' ? 'Original Interview Recording' : 'IndicF5-Local',
+      tierUsed: kind === 'original' ? 'Authentic Reference' : 'Pre-rendered Tribute',
+    });
+    return objectUrl;
+  } finally {
+    cleanup();
   }
-
-  const blob = await res.blob();
-  if (blob.size < 1024) throw new Error('Audio clip payload was empty.');
-  const objectUrl = URL.createObjectURL(blob);
-  rememberResult(key, {
-    url: objectUrl,
-    engineName: kind === 'original' ? 'Original Interview Recording' : 'IndicF5-Local',
-    tierUsed: kind === 'original' ? 'Authentic Reference' : 'Pre-rendered Tribute',
-  });
-  return objectUrl;
 }
 
 export async function synthesizeVoiceUrl(
@@ -180,19 +271,25 @@ export async function synthesizeVoiceUrl(
   }
 
   // Prefer POST /synthesize so we always surface exact engineName & duration metadata;
-  // fall back to /stream_speech only if short streaming is specifically desired.
-  const payloadText = clean.length > MAX_STREAM_TEXT_CHARS ? clean.slice(0, MAX_STREAM_TEXT_CHARS) : clean;
-  const res = await fetch(`${VOICE_API}/synthesize`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      text: payloadText,
-      cadence,
-      tier,
-      sample_rate: 24000,
-    }),
-    signal: buildSignal(SYNTH_TIMEOUT_MS, options.signal),
-  });
+  // split cleanly on sentence boundaries if longer than MAX_STREAM_TEXT_CHARS.
+  const { text: payloadText } = clipSpeakableText(clean, MAX_STREAM_TEXT_CHARS);
+  const { signal, cleanup } = buildSignal(SYNTH_TIMEOUT_MS, options.signal);
+  let res: Response;
+  try {
+    res = await fetch(`${VOICE_API}/synthesize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: payloadText,
+        cadence,
+        tier,
+        sample_rate: 24000,
+      }),
+      signal,
+    });
+  } finally {
+    cleanup();
+  }
 
   if (!res.ok) {
     let detail = `Voice synthesis failed (HTTP ${res.status}).`;

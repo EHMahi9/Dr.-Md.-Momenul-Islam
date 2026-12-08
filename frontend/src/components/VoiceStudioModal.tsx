@@ -3,7 +3,9 @@ import { Mic, MicOff, Play, ShieldAlert, ShieldCheck, Square, Volume2, X } from 
 import {
   SYNTHETIC_TRIBUTE_LABEL,
   VoiceHealth,
+  clearActiveAudio,
   fetchPrototypeAudioUrl,
+  registerActiveAudio,
 } from '../services/voiceClient';
 
 interface VoiceStudioModalProps {
@@ -68,6 +70,7 @@ interface BrowserSpeechRecognition {
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
+  abort?: () => void;
 }
 
 export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
@@ -78,6 +81,7 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
   onVoiceTranscriptSubmit,
 }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const clipAbortRef = useRef<AbortController | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
 
   const [activeClip, setActiveClip] = useState<ClipKey | null>(null);
@@ -90,9 +94,26 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) {
-      audioRef.current?.pause();
-      recognitionRef.current?.stop();
+      clipAbortRef.current?.abort();
+      clipAbortRef.current = null;
+      if (audioRef.current) {
+        audioRef.current.pause();
+        clearActiveAudio(audioRef.current);
+      }
+      const rec = recognitionRef.current;
+      if (rec) {
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+        try {
+          rec.abort ? rec.abort() : rec.stop();
+        } catch {
+          // ignore recognition cleanup error
+        }
+        recognitionRef.current = null;
+      }
       setListening(false);
+      setLoadingClip(null);
       setActiveClip(null);
       setErrorMsg(null);
     }
@@ -101,9 +122,12 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
   if (!isOpen) return null;
 
   const stopAudio = () => {
+    clipAbortRef.current?.abort();
+    clipAbortRef.current = null;
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
+      clearActiveAudio(audioRef.current);
     }
     setActiveClip(null);
   };
@@ -114,23 +138,35 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
       stopAudio();
       return;
     }
+    clipAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    clipAbortRef.current = ctrl;
     setLoadingClip(clip.key);
     try {
-      const url = await fetchPrototypeAudioUrl(clip.filename, clip.kind);
+      const url = await fetchPrototypeAudioUrl(clip.filename, clip.kind, ctrl.signal);
+      if (ctrl.signal.aborted) return;
       if (!audioRef.current) {
         audioRef.current = new Audio();
       }
       const aud = audioRef.current;
+      registerActiveAudio(aud, () => setActiveClip(null));
       aud.pause();
       aud.src = url;
-      aud.onended = () => setActiveClip(null);
+      aud.onended = () => {
+        clearActiveAudio(aud);
+        setActiveClip(null);
+      };
       await aud.play();
       setActiveClip(clip.key);
       setStatusMsg(clip.title);
     } catch (err: unknown) {
-      const e = err as { message?: string };
+      const e = err as { name?: string; message?: string };
+      if (e?.name === 'AbortError') return;
       setErrorMsg(e?.message || 'Voice sidecar is offline — text clinical chat remains active.');
     } finally {
+      if (clipAbortRef.current === ctrl) {
+        clipAbortRef.current = null;
+      }
       setLoadingClip(null);
     }
   };
@@ -256,8 +292,8 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
                   key={clip.key}
                   type="button"
                   onClick={() => playClip(clip)}
-                  disabled={isThisLoading}
-                  className={`w-full text-left p-3 rounded-xl border transition-all flex items-center justify-between gap-3 ${
+                  disabled={!voiceOnline || isThisLoading}
+                  className={`w-full text-left p-3 rounded-xl border transition-all flex items-center justify-between gap-3 disabled:opacity-50 disabled:cursor-not-allowed ${
                     isThisPlaying
                       ? 'bg-teal-50 dark:bg-teal-950/40 border-teal-400 dark:border-teal-600'
                       : 'bg-white dark:bg-slate-800/60 border-stone-200 dark:border-slate-700 hover:border-teal-400'

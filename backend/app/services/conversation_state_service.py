@@ -59,6 +59,8 @@ SPECIFIC_LOCATION_PATTERNS = [
 ]
 
 PRECIPITATING_EVENT_PATTERNS = [
+    # Negative confirmation / No trauma (MUST precede sprain/injury so "without any injury" is not misclassified as injury)
+    (r'\b(pore\s*jai\s*nai|no\s*(?:trauma\s+or\s+)?injury|kichu\s*hoy\s*nai|emnitei|spontaneous|without\s+(?:any\s+)?(?:injury|trauma|falling))\b|(আঘাত\s*পাইনি|আঘাত\s*ছাড়া|এমনিতেই)', "no_trauma_reported"),
     # Trauma / Sprain / Fall (Out-of-corpus in 14 NHS active conditions)
     (r'\b(pore\s*gechi|achhar|twisting|twist|moshkacche|moshke|sprain|injury|sports|fell|tripped|slip)\b|(আঘাত|মচকে|পড়ে\s*গেছি|পড়ে\s*গেছি)', "sprain/injury"),
     # Cut / Wound / Laceration (DOC-NHS-006)
@@ -69,8 +71,6 @@ PRECIPITATING_EVENT_PATTERNS = [
     (r'\b(poka|bee|wasp|ant|mosquito|kamor|sting|bite|stings)\b|(পোকা|মৌমাছি|কামড়|কামড়)', "insect_bite"),
     # Heavy / oily food (DOC-NHS-014 Heartburn)
     (r'\b(oily\s*food|heavy\s*food|khabar\s*por|after\s*eating|teljukto)\b|(তেলযুক্ত\s*খাবার|ভারী\s*খাবার)', "post_meal_reflux"),
-    # Negative confirmation / No trauma
-    (r'\b(pore\s*jai\s*nai|no\s*injury|kichu\s*hoy\s*nai|emnitei|spontaneous|without\s*injury)\b|(আঘাত\s*পাইনি|এমনিতেই)', "no_trauma_reported"),
 ]
 
 ASSOCIATED_SYMPTOM_PATTERNS = [

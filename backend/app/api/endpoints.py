@@ -80,8 +80,8 @@ from app.schemas.api_models import (
 logger = logging.getLogger("dr_momenul_islam.api")
 router = APIRouter()
 
-RETRIEVAL_MAX_WORKERS = 1
-RETRIEVAL_MAX_INFLIGHT = 2  # 1 executing + at most 1 queued waiter
+RETRIEVAL_MAX_WORKERS = 2
+RETRIEVAL_MAX_INFLIGHT = 4  # 2 executing + at most 2 queued waiters
 RETRIEVAL_TIMEOUT_SEC = 75.0
 RETRIEVAL_DRAIN_TIMEOUT_SEC = 80.0
 
@@ -219,6 +219,7 @@ async def run_bounded_retrieval(
                     "error": "RETRIEVAL_CAPACITY_EXHAUSTED",
                     "message": "Retrieval capacity limit exceeded; please retry shortly.",
                 },
+                headers={"Retry-After": "5"},
             )
 
         released = False
@@ -734,10 +735,7 @@ async def chat_endpoint(
                 evidence_presentation_policy="SUPPRESS_UNRELATED_CARDS_SHOW_ABSTENTION",
             )
 
-        # Resolve retrieval ONLY after safety checks clear
-        retrieval_service = _resolve_chat_retrieval_service(request)
-
-        # 3. Explicit Out-of-Corpus Topic Intercept
+        # 3. Explicit Out-of-Corpus Topic Intercept (zero retrieval dependency; fast-path abstention)
         if qu_result.intent_category == QueryIntentCategory.UNSUPPORTED_ACTIVE_CORPUS:
             context_state = conv_service.update_context_state(
                 req.context_state,
@@ -748,10 +746,17 @@ async def chat_endpoint(
             context_state.session_id = session_id
             context_state.next_action = ConversationAction.ABSTAIN
             context_state.clarification_state = ClarificationState.UNSUPPORTED_TOPIC
-            
-            norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_msg, top_k=5)
-            outcome_state, confidence_assessment = classify_retrieval_outcome(clean_msg, evidence)
-            metadata = build_retrieval_metadata(retrieval_service)
+
+            evidence = []
+            outcome_state = RetrievalOutcomeState.UNSUPPORTED_BY_ACTIVE_CORPUS
+            confidence_assessment = ConfidenceAssessment(
+                state=RetrievalOutcomeState.UNSUPPORTED_BY_ACTIVE_CORPUS,
+                confidence_level="NONE",
+                top_score=0.0,
+                score_spread=0.0,
+                summary_reason="Query topic falls outside the 14 active NHS first-aid conditions.",
+            )
+            metadata = None
             gen_result = generation_service.generate_response(clean_msg, evidence, preferred_language=pref_lang)
             
             return ChatResponse(
@@ -786,8 +791,12 @@ async def chat_endpoint(
         )
         context_state.session_id = session_id
         
+        metadata = None
+
         # Check if this is a follow-up clarification turn (turn_count > 1)
         if context_state.turn_count > 1 and req.context_state is not None:
+            retrieval_service = _resolve_chat_retrieval_service(request)
+            metadata = build_retrieval_metadata(retrieval_service)
             # Build Refined Query Representation from accumulated context
             refined_query = conv_service.build_refined_query(context_state)
             norm_query, evidence = await run_bounded_retrieval(retrieval_service, refined_query, top_k=5)
@@ -821,11 +830,19 @@ async def chat_endpoint(
         else:
             # Turn 1: Initial user query
             if qu_result.intent_category == QueryIntentCategory.UNDERSPECIFIED_AMBIGUOUS:
-                norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_msg, top_k=5)
-                outcome_state, confidence_assessment = classify_retrieval_outcome(clean_msg, evidence)
-                
-                # Plan adaptive first clarification question
-                first_clar = conv_service.plan_clarification_question(context_state, preferred_lang=pref_lang, evidence=evidence)
+                # Skip neural retrieval on Turn-1 ambiguous triage; clarify intent first in <5ms
+                evidence = []
+                outcome_state = RetrievalOutcomeState.NO_RELEVANT_EVIDENCE
+                confidence_assessment = ConfidenceAssessment(
+                    state=RetrievalOutcomeState.NO_RELEVANT_EVIDENCE,
+                    confidence_level="NONE",
+                    top_score=0.0,
+                    score_spread=0.0,
+                    summary_reason="Additional symptom details needed before retrieving grounded NHS guidance.",
+                )
+
+                # Plan targeted first clarification question without wasted retrieval
+                first_clar = conv_service.plan_clarification_question(context_state, preferred_lang=pref_lang, evidence=None)
                 if first_clar:
                     qu_result.clarification_question = first_clar
                     next_action = ConversationAction.CLARIFY
@@ -836,15 +853,20 @@ async def chat_endpoint(
                     clar_state = context_state.clarification_state
                     policy = "SUPPRESS_UNRELATED_CARDS_SHOW_ABSTENTION"
             else:
-                # Clearly answerable single-turn query
-                next_action = ConversationAction.ANSWER
-                clar_state = ClarificationState.NOT_NEEDED
-                policy = "SHOW_GROUNDING_CARDS"
-                
+                retrieval_service = _resolve_chat_retrieval_service(request)
+                metadata = build_retrieval_metadata(retrieval_service)
                 norm_query, evidence = await run_bounded_retrieval(retrieval_service, clean_msg, top_k=5)
                 outcome_state, confidence_assessment = classify_retrieval_outcome(clean_msg, evidence)
 
-        metadata = build_retrieval_metadata(retrieval_service)
+                if evidence:
+                    next_action = ConversationAction.ANSWER
+                    clar_state = ClarificationState.NOT_NEEDED
+                    policy = "SHOW_GROUNDING_CARDS"
+                else:
+                    next_action = ConversationAction.ABSTAIN
+                    clar_state = ClarificationState.NOT_NEEDED
+                    policy = "SUPPRESS_UNRELATED_CARDS_SHOW_ABSTENTION"
+
         gen_result = generation_service.generate_response(clean_msg, evidence, preferred_language=pref_lang)
         actual_response_lang = qu_result.resolved_response_language
         
