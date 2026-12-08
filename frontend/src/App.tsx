@@ -71,6 +71,9 @@ export const App: React.FC = () => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const conversationEpochRef = useRef<number>(0);
   const activeAbortRef = useRef<AbortController | null>(null);
+  const lastHealthCheckAtRef = useRef<number>(0);
+  const healthMissCountRef = useRef<number>(0);
+  const voiceMissCountRef = useRef<number>(0);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -78,27 +81,44 @@ export const App: React.FC = () => {
     window.localStorage.setItem('drmomenul_theme', theme);
   }, [theme]);
 
-  const checkHealth = useCallback(() => {
+  const checkHealth = useCallback((force: boolean = false) => {
+    const nowMs = Date.now();
+    if (!force && nowMs - lastHealthCheckAtRef.current < 10000) {
+      return;
+    }
+    lastHealthCheckAtRef.current = nowMs;
+
     fetchHealth()
       .then((data) => {
+        healthMissCountRef.current = 0;
         setHealth(data);
         setError((prev) => (prev?.retryKind === 'health' ? null : prev));
       })
       .catch((err) => {
         console.warn('Backend health check failed:', err);
-        setHealth(null);
+        healthMissCountRef.current += 1;
+        if (healthMissCountRef.current >= 2) {
+          setHealth(null);
+        }
       });
 
     fetchVoiceHealth()
-      .then((vh) => setVoiceHealth(vh))
-      .catch(() => setVoiceHealth(null));
+      .then((vh) => {
+        voiceMissCountRef.current = 0;
+        setVoiceHealth(vh);
+      })
+      .catch(() => {
+        voiceMissCountRef.current += 1;
+        if (voiceMissCountRef.current >= 2) {
+          setVoiceHealth(null);
+        }
+      });
   }, []);
 
   useEffect(() => {
-    checkHealth();
-    const intervalMs = health && voiceHealth ? 60000 : 30000;
-    const iv = window.setInterval(checkHealth, intervalMs);
-    const onWake = () => checkHealth();
+    checkHealth(true);
+    const iv = window.setInterval(() => checkHealth(false), 60000);
+    const onWake = () => checkHealth(false);
     window.addEventListener('focus', onWake);
     window.addEventListener('online', onWake);
     return () => {
@@ -106,7 +126,7 @@ export const App: React.FC = () => {
       window.removeEventListener('focus', onWake);
       window.removeEventListener('online', onWake);
     };
-  }, [checkHealth, health, voiceHealth]);
+  }, [checkHealth]);
 
   useEffect(() => {
     return () => {
