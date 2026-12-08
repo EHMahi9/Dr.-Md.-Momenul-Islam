@@ -258,11 +258,15 @@ export interface CorpusLifecycleResponse {
   };
 }
 
+export type ThemeMode = 'light' | 'dark';
+export type ProductMode = 'health' | 'viva';
+
 export interface Message {
   id: string;
   sender: 'user' | 'assistant';
   text: string;
   timestamp: string;
+  isVoiceAuditDemo?: boolean;
   outcomeState?: RetrievalOutcomeState;
   confidenceAssessment?: ConfidenceAssessment;
   nextAction?: ConversationAction;
