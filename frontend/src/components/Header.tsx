@@ -1,12 +1,16 @@
 import React from 'react';
 import { Activity, Info, Menu, Plus, Volume2 } from 'lucide-react';
 import { HealthResponse, ProductMode } from '../types';
+import { HEADER_STRINGS, UiLang } from '../i18n';
 
 interface HeaderProps {
   health: HealthResponse | null;
   productMode: ProductMode;
   voiceOnline: boolean;
   hasMessages: boolean;
+  uiLang: UiLang;
+  responseLang: 'auto' | 'bn' | 'en';
+  onResponseLangChange: (lang: 'auto' | 'bn' | 'en') => void;
   onToggleSidebar: () => void;
   onNewQuestion: () => void;
   onOpenSpecs: () => void;
@@ -18,19 +22,24 @@ export const Header: React.FC<HeaderProps> = ({
   productMode,
   voiceOnline,
   hasMessages,
+  uiLang,
+  responseLang,
+  onResponseLangChange,
   onToggleSidebar,
   onNewQuestion,
   onOpenSpecs,
   onOpenVoiceStudio,
 }) => {
+  const s = HEADER_STRINGS[uiLang];
+
   return (
     <header className="bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-stone-200/80 dark:border-slate-800 sticky top-0 z-20 transition-colors">
       <div className="max-w-4xl mx-auto h-14 px-3 sm:px-5 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={onToggleSidebar}
-            aria-label="Toggle sidebar"
+            aria-label={s.toggleSidebar}
             className="p-2 rounded-lg text-stone-600 dark:text-slate-300 hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors"
           >
             <Menu className="w-4 h-4" />
@@ -44,41 +53,48 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <Activity className="w-3.5 h-3.5" />
             </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="text-sm font-semibold text-stone-900 dark:text-slate-100 tracking-tight truncate">
-                  Dr. Md. Momenul Islam
-                </h1>
+            <div className="flex items-center gap-2 min-w-0">
+              <h1 className="text-sm font-semibold text-stone-900 dark:text-slate-100 tracking-tight truncate">
+                {s.brandTitle}
+              </h1>
+              <span
+                title={health ? s.ready : s.connecting}
+                className={`inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full flex-shrink-0 ${
+                  health
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
+                }`}
+              >
                 <span
-                  title={health ? 'NHS Clinical Retrieval Ready' : 'Connecting to Retrieval Service'}
-                  className={`inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full ${
-                    health
-                      ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
-                      : 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    health ? 'bg-emerald-500' : 'bg-amber-500 animate-pulse'
                   }`}
-                >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      health ? 'bg-emerald-500' : 'bg-amber-500 animate-pulse'
-                    }`}
-                  />
-                  <span className="hidden sm:inline">{health ? 'Ready' : 'Connecting'}</span>
-                </span>
-              </div>
+                />
+                <span className="hidden sm:inline">{health ? s.ready : s.connecting}</span>
+              </span>
             </div>
           </div>
         </div>
 
         <div className="flex items-center gap-1.5 flex-shrink-0">
+          <button
+            type="button"
+            onClick={() => onResponseLangChange(responseLang === 'bn' ? 'en' : 'bn')}
+            title={s.langTooltip}
+            className="inline-flex items-center px-2 py-1 rounded-lg text-[11px] font-semibold border border-stone-200 dark:border-slate-700 bg-stone-50 dark:bg-slate-800 text-stone-700 dark:text-slate-200 hover:border-teal-500 transition-colors"
+          >
+            {uiLang === 'bn' ? 'EN' : 'বাংলা'}
+          </button>
+
           {hasMessages && (
             <button
               type="button"
               onClick={onNewQuestion}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-stone-700 dark:text-slate-200 hover:bg-stone-100 dark:hover:bg-slate-800 border border-stone-200 dark:border-slate-700 transition-colors"
-              title="Start a new question"
+              title={s.newBtn}
             >
               <Plus className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">New</span>
+              <span className="hidden sm:inline">{s.newBtn}</span>
             </button>
           )}
 
@@ -86,20 +102,20 @@ export const Header: React.FC<HeaderProps> = ({
             type="button"
             onClick={onOpenSpecs}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-stone-600 dark:text-slate-300 hover:bg-stone-100 dark:hover:bg-slate-800 border border-stone-200/80 dark:border-slate-700 transition-colors"
-            title="Covered NHS topics & architecture specs"
+            title={s.topicsSpecs}
           >
             <Info className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-            <span className="hidden sm:inline">Topics &amp; Specs</span>
+            <span className="hidden sm:inline">{s.topicsSpecs}</span>
           </button>
 
           <button
             type="button"
             onClick={onOpenVoiceStudio}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white transition-colors"
-            title="Father Voice Tribute & Audio Provenance Studio"
+            title={s.voice}
           >
             <Volume2 className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Voice</span>
+            <span className="hidden sm:inline">{s.voice}</span>
             {voiceOnline && <span className="w-1.5 h-1.5 rounded-full bg-emerald-300" />}
           </button>
         </div>

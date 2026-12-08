@@ -2,13 +2,14 @@ import React from 'react';
 import { BookOpen, Cpu, Database, Volume2, X } from 'lucide-react';
 import { HealthResponse } from '../types';
 import { VoiceHealth } from '../services/voiceClient';
-import { ACTIVE_NHS_TOPICS } from '../i18n';
+import { ACTIVE_NHS_TOPICS_LOCALIZED, SPECS_STRINGS, UiLang } from '../i18n';
 
 interface SystemSpecsModalProps {
   isOpen: boolean;
   onClose: () => void;
   health: HealthResponse | null;
   voiceHealth: VoiceHealth | null;
+  uiLang?: UiLang;
 }
 
 export const SystemSpecsModal: React.FC<SystemSpecsModalProps> = ({
@@ -16,8 +17,10 @@ export const SystemSpecsModal: React.FC<SystemSpecsModalProps> = ({
   onClose,
   health,
   voiceHealth,
+  uiLang = 'en',
 }) => {
   if (!isOpen) return null;
+  const s = SPECS_STRINGS[uiLang];
 
   return (
     <div
@@ -33,16 +36,16 @@ export const SystemSpecsModal: React.FC<SystemSpecsModalProps> = ({
               id="specs-modal-title"
               className="text-base font-bold text-stone-900 dark:text-slate-100"
             >
-              Covered Topics &amp; System Architecture
+              {s.title}
             </h2>
             <p className="text-xs text-stone-500 dark:text-slate-400 mt-0.5">
-              Evidence-only NHS retrieval with strict pre-retrieval safety gates ($0/mo hosted)
+              {s.subtitle}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close system specs"
+            aria-label={s.title}
             className="p-1.5 rounded-lg border border-stone-200 dark:border-slate-700 text-stone-500 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white"
           >
             <X className="w-4 h-4" />
@@ -52,15 +55,15 @@ export const SystemSpecsModal: React.FC<SystemSpecsModalProps> = ({
         <div className="rounded-xl border border-stone-200 dark:border-slate-700 bg-stone-50 dark:bg-slate-800/60 p-3.5 space-y-2">
           <div className="flex items-center gap-2 text-xs font-bold text-stone-900 dark:text-slate-100">
             <BookOpen className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-            <span>14 Active NHS First-Aid Topics</span>
+            <span>{s.topicsTitle}</span>
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {ACTIVE_NHS_TOPICS.map((topic) => (
+            {ACTIVE_NHS_TOPICS_LOCALIZED.map((topic) => (
               <span
-                key={topic}
+                key={topic.en}
                 className="text-[11px] px-2 py-0.5 rounded-full bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 text-stone-700 dark:text-slate-300"
               >
-                {topic}
+                {uiLang === 'bn' ? topic.bn : topic.en}
               </span>
             ))}
           </div>
@@ -69,17 +72,17 @@ export const SystemSpecsModal: React.FC<SystemSpecsModalProps> = ({
         <div className="rounded-xl border border-stone-200 dark:border-slate-700 bg-stone-50 dark:bg-slate-800/60 p-3.5 space-y-2">
           <div className="flex items-center gap-2 text-xs font-bold text-stone-900 dark:text-slate-100">
             <Cpu className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-            <span>Retrieval Engine &amp; Evidence Contract</span>
+            <span>{s.engineTitle}</span>
           </div>
           <div className="flex flex-wrap gap-2 text-[11px] font-mono text-stone-600 dark:text-slate-300">
             <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700">
               {health?.retrieval_strategy ?? 'STRATEGY_5_DUAL_TOPICAL_LEXICAL_ANCHOR'}
             </span>
             <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700">
-              {health?.active_corpus_chunks ?? 119} NHS OGL v3.0 chunks
+              {health?.active_corpus_chunks ?? 119} {s.chunksSuffix}
             </span>
             <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700">
-              Mode: {health?.generation_enabled ? 'LLM Grounded' : 'Evidence-Only Extractive'}
+              {s.modePrefix} {health?.generation_enabled ? s.modeLlm : s.modeEvidence}
             </span>
           </div>
         </div>
@@ -87,26 +90,25 @@ export const SystemSpecsModal: React.FC<SystemSpecsModalProps> = ({
         <div className="rounded-xl border border-stone-200 dark:border-slate-700 bg-stone-50 dark:bg-slate-800/60 p-3.5 space-y-1.5">
           <div className="flex items-center gap-2 text-xs font-bold text-stone-900 dark:text-slate-100">
             <Volume2 className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-            <span>Voice Sidecar &amp; Ethical Provenance</span>
+            <span>{s.voiceTitle}</span>
           </div>
           <p className="text-xs text-stone-600 dark:text-slate-300 leading-relaxed">
             {voiceHealth
-              ? `Connected (${voiceHealth.active_tier_mode || 'tier1_neural_clone'} · F0 ${voiceHealth.signature_f0_hz} Hz · ${
+              ? `${uiLang === 'bn' ? 'সংযুক্ত' : 'Connected'} (${voiceHealth.active_tier_mode || 'tier1_neural_clone'} · F0 ${voiceHealth.signature_f0_hz} Hz · ${
                   voiceHealth.tier1_local_openvoice_configured ? 'OpenVoiceV2 + ' : ''
                 }${voiceHealth.tier1_local_indicf5_configured ? 'IndicF5-Local' : 'Formant'}).`
-              : 'Voice sidecar is offline; clinical text retrieval and safety gates operate independently.'}{' '}
-            Synthetic streams always carry <code>X-AI-Synthetic-Attribution</code>.
+              : s.voiceOffline}{' '}
+            <code>X-AI-Synthetic-Attribution</code>
           </p>
         </div>
 
         <div className="rounded-xl border border-stone-200 dark:border-slate-700 bg-stone-50 dark:bg-slate-800/60 p-3.5 space-y-1">
           <div className="flex items-center gap-2 text-xs font-bold text-stone-900 dark:text-slate-100">
             <Database className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-            <span>Surgical Viva Separation</span>
+            <span>{s.vivaTitle}</span>
           </div>
           <p className="text-xs text-stone-600 dark:text-slate-300 leading-relaxed">
-            Learn Medicine (Surgical Viva) separates Dr. Md. Momenul Islam&apos;s ward notes from textbooks.
-            Interactive viva grading is paused while running in $0 evidence-only mode.
+            {s.vivaDesc}
           </p>
         </div>
       </div>

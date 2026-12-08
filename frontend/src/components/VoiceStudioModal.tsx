@@ -1,18 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, Play, ShieldAlert, ShieldCheck, Square, Volume2, X } from 'lucide-react';
 import {
-  SYNTHETIC_TRIBUTE_LABEL,
   VoiceHealth,
   clearActiveAudio,
   fetchPrototypeAudioUrl,
   registerActiveAudio,
 } from '../services/voiceClient';
+import { UiLang, VOICE_STRINGS } from '../i18n';
 
 interface VoiceStudioModalProps {
   isOpen: boolean;
   onClose: () => void;
   voiceHealth: VoiceHealth | null;
   voiceOnline: boolean;
+  uiLang?: UiLang;
   onVoiceTranscriptSubmit: (transcript: string) => void;
 }
 
@@ -78,19 +79,23 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
   onClose,
   voiceHealth,
   voiceOnline,
+  uiLang = 'en',
   onVoiceTranscriptSubmit,
 }) => {
+  const vs = VOICE_STRINGS[uiLang];
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const clipAbortRef = useRef<AbortController | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
 
   const [activeClip, setActiveClip] = useState<ClipKey | null>(null);
   const [loadingClip, setLoadingClip] = useState<ClipKey | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string>(
-    'Compare authentic interview audio vs verified IndicF5 tribute or speak your question'
-  );
+  const [statusMsg, setStatusMsg] = useState<string>(vs.studioReadyStatus);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [listening, setListening] = useState(false);
+
+  useEffect(() => {
+    setStatusMsg(vs.studioReadyStatus);
+  }, [vs.studioReadyStatus]);
 
   useEffect(() => {
     if (!isOpen) {
@@ -207,7 +212,7 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
     rec.onend = () => setListening(false);
     recognitionRef.current = rec;
     setListening(true);
-    setStatusMsg('Listening in Bangla / English… speak your clinical question');
+    setStatusMsg(vs.studioListening);
     rec.start();
   };
 
@@ -226,16 +231,16 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
               className="text-base font-bold text-stone-900 dark:text-slate-100 flex items-center gap-2"
             >
               <Volume2 className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-              <span>Two-Way Voice &amp; Provenance Studio</span>
+              <span>{vs.studioTitle}</span>
             </h2>
             <p className="text-xs text-stone-500 dark:text-slate-400 mt-0.5">
-              Routes spoken input through identical safety, retrieval &amp; abstention guardrails.
+              {vs.studioSubtitle}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close voice studio"
+            aria-label={vs.studioTitle}
             className="p-1.5 rounded-lg border border-stone-200 dark:border-slate-700 text-stone-500 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white"
           >
             <X className="w-4 h-4" />
@@ -261,8 +266,8 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
               <ShieldCheck className="w-3.5 h-3.5" />
               <span>
                 {voiceOnline
-                  ? `${SYNTHETIC_TRIBUTE_LABEL} · F0 ${voiceHealth?.signature_f0_hz ?? 136.75} Hz`
-                  : 'Voice sidecar offline · Text clinical retrieval remains active'}
+                  ? `${vs.tributeBanner} · F0 ${voiceHealth?.signature_f0_hz ?? 136.75} Hz`
+                  : vs.offlineText}
               </span>
             </div>
           </div>
@@ -281,7 +286,7 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
         {/* Provenance & Benchmark Comparison Clips */}
         <div className="space-y-2">
           <p className="text-[11px] font-bold uppercase tracking-wider text-stone-500 dark:text-slate-400">
-            Instant Audio Provenance Audit (Original vs IndicF5 Tribute)
+            {vs.auditClipsHeading}
           </p>
           <div className="grid gap-2">
             {DEMO_CLIPS.map((clip) => {
@@ -335,7 +340,7 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
             }`}
           >
             {listening ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
-            <span>{listening ? 'Stop Listening' : 'Speak Question (Mic)'}</span>
+            <span>{listening ? vs.stopListeningBtn : vs.speakBtn}</span>
           </button>
 
           <button
@@ -343,7 +348,7 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
             onClick={onClose}
             className="px-3.5 py-2 rounded-xl text-xs font-semibold border border-stone-200 dark:border-slate-700 bg-stone-50 dark:bg-slate-800 text-stone-700 dark:text-slate-200 hover:bg-stone-100 dark:hover:bg-slate-700"
           >
-            Return to Text Chat
+            {vs.returnChatBtn}
           </button>
         </div>
       </div>

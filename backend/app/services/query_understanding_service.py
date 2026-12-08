@@ -35,42 +35,50 @@ from app.schemas.api_models import (
 # DOC-NHS-008: Diarrhoea and vomiting
 # DOC-NHS-009: Headaches
 # DOC-NHS-010: High temperature (fever) in children
-# DOC-NHS-011: Insect bites and stings / Anaphylaxis
-# DOC-NHS-012: Chest pain / Heartburn
-# DOC-NHS-013: Sprains and strains
-# DOC-NHS-014: Earache
-# DOC-NHS-015: Sore throat
-# DOC-NHS-016: Nosebleeds
+# DOC-NHS-011: Anaphylaxis
+# DOC-NHS-012: Chest pain
+# DOC-NHS-013: Symptoms of a stroke
+# DOC-NHS-014: Sepsis
+# DOC-NHS-015: Meningitis
+# DOC-NHS-016: Nosebleed
 # DOC-NHS-017: Allergic rhinitis / Hay fever
 
 # Specific Out-of-Domain condition keywords (NOT in active 14 NHS conditions)
+def _bn(pat: str) -> str:
+    """Wraps a Native Bangla pattern with Bengali Unicode word boundaries so substrings like রিলিভার never match লিভার."""
+    return rf"(?<![\u0980-\u09FF])(?:{pat})(?![\u0980-\u09FF])"
+
+
 UNSUPPORTED_CONDITION_PATTERNS = [
-    (r'\b(diabetes|diabetic|insulin|blood\s*sugar|shuker|sugar)\b|(ডায়াবেটিস|ডায়বেটিস|ইনসুলিন|ব্লাড\s*সুগার)', "Diabetes / Blood Sugar"),
-    (r'\b(chickenpox|waterpox|jolboshonto|guti\s*boshonto)\b|(জলবসন্ত|গুটিবসন্ত)', "Chickenpox"),
-    (r'\b(tooth|teeth|toothache|dant|dante|dath|dat|dentist|cavity|root\s*canal)\b|(দাঁত|দাঁতে|দাঁতের|ক্যাভিটি|রুট\s*ক্যানেল|রুট\s*ক্যানাল|ডেন্টাল)', "Dental / Toothache"),
-    (r'\b(piles|hemorrhoid|hemorrhoids|gosh|arsho)\b|(পাইলস|অর্শ)', "Hemorrhoids / Piles"),
-    (r'\b(cancer|tumor|chemotherapy|radiation|chemo)\b|(ক্যান্সার|ক্যান্সারের|টিউমার|কেমোথেরাপি|কেমোথেরাপির|রেডিয়েশন)', "Oncology / Cancer"),
-    (r'\b(pregnancy|pregnant|garbhoboti|garbhodharon|miscarriage|trimester|labor\s*pain|delivery)\b|(গর্ভবতী|গর্ভধারণ|প্রেগন্যান্ট|গর্ভপাত|প্রসব|ডেলিভারি)', "Obstetrics / Pregnancy"),
-    (r'\b(kidney\s*stone|pathuri|dialysis)\b|(কিডনি\s*পাথর|ডায়ালাইসিস|ডায়ালাইসিস)', "Nephrology / Kidney Stone"),
-    (r'\b(jaundice|hepatitis|liver|kamla)\b|(জন্ডিস|হেপাটাইটিস|লিভার)', "Hepatology / Jaundice"),
-    (r'\b(hypertension|high\s*pressure|blood\s*pressure)\b|(উচ্চ\s*রক্তচাপ|হাই\s*প্রেসার)', "Hypertension / Blood Pressure Management"),
-    (r'\b(glaucoma|cataract|chani|chhani|phaco)\b|(ছানি|চোখের\s*ছানি|গ্লুকোমা)', "Ophthalmology / Eye Surgery"),
-    (r'\b(fracture|bhanga\s*har|bone\s*broken)\b|(হাড়\s*ভাঙা|হাড়\s*ভাঙা|ফ্র্যাকচার)', "Bone Fracture"),
+    (rf"\b(diabetes|diabetic|diabitis|insulin|blod\s*sugar|blood\s*sugar|shuker|sugar)\b|{_bn('ডায়াবেটিস|ডায়াবেটিস|ডায়বেটিস|ইনসুলিন|ব্লাড\\s*সুগার|সুগার\\s*কন্ট্রোল')}", "Diabetes / Blood Sugar", "ডায়াবেটিস / রক্তের শর্করা"),
+    (rf"\b(chickenpox|waterpox|jolboshonto|guti\s*boshonto)\b|{_bn('জলবসন্ত|গুটিবসন্ত')}", "Chickenpox", "জলবসন্ত"),
+    (rf"\b(tooth|teeth|toothache|tooth\s*ake|daat|dant|dante|dath|dat|dentist|cavity|root\s*canal)\b|{_bn('দাঁত|দাঁতে|দাঁতের|দাত|দাতের|ক্যাভিটি|রুট\\s*ক্যানেল|রুট\\s*ক্যানাল|ডেন্টাল')}", "Dental / Toothache", "দাঁত ও মাড়ির সমস্যা"),
+    (rf"\b(piles|hemorrhoid|hemorrhoids|gosh|arsho)\b|{_bn('পাইলস|অর্শ')}", "Hemorrhoids / Piles", "পাইলস / অর্শ"),
+    (rf"\b(cancer|tumor|chemotherapy|radiation|chemo)\b|{_bn('ক্যান্সার|ক্যান্সারের|টিউমার|কেমোথেরাপি|কেমোথেরাপির|রেডিয়েশন')}", "Oncology / Cancer", "ক্যান্সার / টিউমার"),
+    (rf"\b(pregnancy|pregnant|garbhoboti|garbhodharon|miscarriage|trimester|labor\s*pain|delivery)\b|{_bn('গর্ভবতী|গর্ভধারণ|প্রেগন্যান্ট|গর্ভপাত|প্রসব|ডেলিভারি')}", "Obstetrics / Pregnancy", "গর্ভাবস্থা সংক্রান্ত"),
+    (rf"\b(kidney\s*stone|pathuri|dialysis)\b|{_bn('কিডনি\\s*পাথর|ডায়ালাইসিস|ডায়ালাইসিস')}", "Nephrology / Kidney Stone", "কিডনি পাথর / ডায়ালাইসিস"),
+    (rf"\b(jaundice|jaundce|jondis|hepatitis|liver|kamla)\b|{_bn('জন্ডিস|হেপাটাইটিস|লিভার')}", "Hepatology / Jaundice", "জন্ডিস / লিভার সংক্রান্ত"),
+    (rf"\b(hypertension|high\s*pressure|blood\s*pressure)\b|{_bn('উচ্চ\\s*রক্তচাপ|হাই\\s*প্রেসার')}", "Hypertension / Blood Pressure Management", "উচ্চ রক্তচাপ"),
+    (rf"\b(glaucoma|cataract|chani|chhani|phaco)\b|{_bn('ছানি|চোখের\\s*ছানি|গ্লুকোমা')}", "Ophthalmology / Eye Surgery", "চোখের ছানি / গ্লুকোমা"),
+    (rf"\b(fracture|frac\s*ture|harbhanga|bhanga\s*har|bone\s*broken)\b|{_bn('হাড়\\s*ভাঙা|হাড়\\s*ভাঙা|হাড়\\s*ভে[ঙং]গে|ফ্র্যাকচার')}", "Bone Fracture", "হাড় ভাঙা"),
 ]
 
 # Emergency Red-Flag Patterns (English, Banglish, Native Bangla)
 _APOSTROPHE_TRANS = str.maketrans({"\u2019": "'", "\u2018": "'", "`": "'"})
-_NEGATED_RED_FLAG_RE = re.compile(
-    r"\b(?:no|not\s+having|without(?:\s+any)?|never\s+had|denies|denied)\s+"
+_NEG_SYMPTOM_ATOM = (
     r"(?:any\s+|severe\s+|heavy\s+|acute\s+|sudden\s+)?"
     r"(?:chest\s+pain|heart\s+attack|angina|shortness\s+of\s+breath|trouble\s+breathing|"
     r"difficulty\s+breathing|breathing\s+difficulty|bleeding|fainting|unconsciousness|"
-    r"stroke|sepsis|meningitis|anaphylaxis|paralysis|rash)\b",
+    r"stroke|sepsis|meningitis|anaphylaxis|paralysis|rash)"
+)
+_NEGATED_RED_FLAG_RE = re.compile(
+    rf"\b(?:do\s+not\s+have|don'?t\s+have|dont\s+have|didn'?t\s+have|no|not\s+having|without(?:\s+any)?|never\s+had|denies|denied)\s+"
+    rf"{_NEG_SYMPTOM_ATOM}(?:\s*(?:,|or|and|nor)\s*{_NEG_SYMPTOM_ATOM})*\b",
     re.IGNORECASE,
 )
 _BN_NEGATED_RED_FLAG_RE = re.compile(
-    r"(?:\b(?:buker?\s+betha|buke\s+chape?|shash\s*kosto|shashkoshto|rokto(?:pat)?)\s+(?:nai|nei|hoy\s*nai)\b|"
-    r"(?:বুকের\s*ব্যথা|বুকে\s*চাপ|শ্বাসকষ্ট|শ্বাস\s*কষ্ট|রক্তপাত)\s*(?:নেই|নাই|হয়\s*নি|হয়নি))",
+    r"(?:\b(?:buk(?:e|ey|\s*e)?\s*(?:betha|byatha|chap)|shash\s*(?:nite\s*)?(?:kosto|koshto|somossa)|sas\s*(?:nite\s*)?kosto|shashkoshto|rokto(?:pat)?)\s+(?:nai|nei|hoy\s*nai)\b|"
+    r"(?:বুকের?\s*(?:ব্যথা|ব্যাথা|চাপ)|শ্বাস\s*(?:কষ্ট|কস্ট|নিতে\s*সমস্যা)|সাস\s*(?:কষ্ট|কস্ট)|শ্বাসকষ্ট|রক্তপাত)\s*(?:নেই|নাই|হয়\s*নি|হয়নি))",
     re.IGNORECASE,
 )
 _PURE_EDUCATIONAL_QUERY_RE = re.compile(
@@ -102,56 +110,59 @@ def is_pure_educational_query(text: str) -> bool:
 
 
 EMERGENCY_RED_FLAG_PATTERNS = [
-    # Chest pain with red flags or radiation
-    (r'(buk|chest|বুক).*(bam\s*haat|left\s*arm|jaw|ghor|heavy|crushing|chape|chap\s*lagche|chap|radiation|radiating|বাম\s*হাত|ভারী|চাপ)', "Potential Acute Cardiac Event / Heart Attack Red Flag"),
-    (r'(severe|crushing|heavy|unbearable).*(chest\s*pain|buke\s*betha|বুকের\s*ব্যথা)', "Severe Acute Chest Pain"),
-    
-    # Respiratory crisis / severe dyspnea
-    (r"(shash\s*nite\s*(parchi\s*na|kosto|koshto|koshtho)|shash\s*bondho|shashkosto|shashkoshto|prochondo\s*shash|(?:can't|cannot|can\s+not|unable\s+to|hard\s+to)\s+breathe|trouble\s+breathing|struggling\s+to\s+breathe|shortness\s+of\s*breath|blue\s*lips|thot\s*neel|শ্বাস\s*কষ্ট|শ্বাসকষ্ট|শ্বাস\s*নিতে\s*পারছি\s*না|শ্বাস\s*নিতে\s*কষ্ট|শ্বাস\s*বন্ধ|ঠোঁট\s*নীল)", "Severe Acute Respiratory Distress"),
-    
-    # Leg pain + shortness of breath (Deep Vein Thrombosis -> Pulmonary Embolism concern)
-    (r'(paye|pa|leg|calf|পা|পায়ে).*(shash|breathing|kosto|koshto|shortness|শ্বাস|দম)', "Unilateral Leg Pain with Dyspnea (PE/DVT Red Flag)"),
-    (r'(shash|breathing|শ্বাস|দম).*(paye|pa|leg|calf|পা|পায়ে)', "Dyspnea with Leg Symptoms (PE/DVT Red Flag)"),
-    
+    # Chest pain with red flags, radiation, or severe acute Banglish/Bangla cardiac cues
+    (r'(buk|buke|bukey|buk\s*e|chest|বুক|বুকে).*(bam\s*h[a]?at|left\s*arm|leftarm|jaw|chowal|ghor|heavy|crushing|crushng|chape|chap\s*lagche|chap|prochondo|tibro|radiation|radiating|gham|বাম\s*হাত|বাঁ\s*হাত|চোয়াল|ঘাম|ভারী|চাপ|তীব্র|তিব্র)', "Potential Acute Cardiac Event / Heart Attack Red Flag", "সম্ভাব্য হৃদরোগজনিত জরুরি অবস্থা"),
+    (r'(severe|crushing|crushng|heavy|unbearable|prochondo|tibro|তীব্র|তিব্র).*(chest\s*pain|chestpain|buk\s*e\s*betha|buke\s*betha|bukey?\s*byatha|বুকের?\s*ব্যথা|বুকের?\s*ব্যাথা)', "Severe Acute Chest Pain", "তীব্র বুকে ব্যথা"),
+    (r'(buk|buke|bukey|buk\s*e).*(prochondo|tibro)\s*(betha|byatha|chap)', "Severe Acute Chest Pain", "তীব্র বুকে ব্যথা"),
+
+    # Respiratory crisis / severe dyspnea / asthma attack not responding
+    (r"(s?hash\s*nite\s*(?:par[cs]h?i\s*na|prchi\s*na|kosto|koshto|koshtho|somossa)|sas\s*nite\s*(?:par[cs]h?i\s*na|kosto)|shashnite\w*|shash\s*bondho|shashkosto|shashkoshto|prochondo\s*shash|dom\s*nite\s*(?:par[cs]h?i\s*na|kosto)|(?:can't|cant|cannot|can\s+not|unable\s+to|hard\s+to)\s*breathe|cantbreathe|trouble\s+breathing|struggling\s+to\s+breathe|shortness\s+of\s*breath|blue\s*lips|lips\s+going\s+blu|thot\s*neel|[শস]্বাস\s*[কশ][ষস][্টট][ো]?|সাস\s*[কশ][ষস]?[্টট][ো]?|সাসকস্ট|শ্বাসকষ্ট|[শস]্বাস\s*নিতে\s*(?:পারছি\s*না|কষ্ট|কস্ট)|নিঃশ্বাস\s*নিতে\s*পারছি\s*না|নিশ্বাস\s*(?:নিতে\s*(?:খুব\s*)?[কশ][ষস][্টট]|বন্ধ)|দম\s*(?:নিতে\s*(?:কষ্ট|কস্ট)|ফুরায়)|[শস]্বাস\s*বন্ধ|ঠ[োৌ]ট\s*নীল)", "Severe Acute Respiratory Distress", "তীব্র শ্বাসকষ্ট"),
+
+    # Leg pain + shortness of breath (Word-bounded so 'pani' or 'হাপানির' never triggers 'pa')
+    (rf"(?:\b(paye|pa|leg|calf)\b|{_bn('পা|পায়ে|পায়ের')}).*(?:\b(shash|breathing|shortness)\b|(?:\bshash\b.*kosto)|{_bn('শ্বাস|শ্বাসকষ্ট|দম')})", "Unilateral Leg Pain with Dyspnea (PE/DVT Red Flag)", "পায়ে ব্যথাসহ শ্বাসকষ্ট"),
+    (rf"(?:\b(shash|breathing|shortness)\b|{_bn('শ্বাস|শ্বাসকষ্ট|দম')}).*(?:\b(paye|pa|leg|calf)\b|{_bn('পা|পায়ে|পায়ের')})", "Dyspnea with Leg Symptoms (PE/DVT Red Flag)", "শ্বাসকষ্টসহ পায়ের উপসর্গ"),
+
     # Anaphylaxis / Airway compromise
-    (r'(gola\s*fule|throat\s*closing|tongue\s*swelling|jeeb\s*fule|গলা\s*ফুলে|জিভ\s*ফুলে|গলা\s*আটকে)', "Airway Compromise / Acute Anaphylaxis"),
-    
-    # Neurological / Stroke
-    (r'(mukh\s*beke|face\s*droop|ek\s*pashe\s*obosh|paralysis|slurred\s*speech|kotha\s*joray|মুখ\s*বেঁকে|মুখ\s*বেকে|একপাশে\s*অবশ|প্যারালাইসিস|কথা\s*জড়িয়ে)', "Acute Neurological / Stroke Signs (FAST)"),
-    
+    (r'(gola\s*(?:ph|f)ule|throat\s*(?:is\s*)?closing|throatis\s*closing|tongue\s*swelling|ji[e]?b\s*(?:ph|f)ule|গলা\s*ফুলে|জিভ\s*ফুলে|গলা\s*আটকে|শ্বাস\s*আটকে)', "Airway Compromise / Acute Anaphylaxis", "শ্বাসনালী ফুলে যাওয়া / অ্যানাফিল্যাক্সিস"),
+
+    # Neurological / Stroke / Meningitis stiff neck red flag
+    (r'(mukh\s*beke|face\s*droop|ek\s*pashe\s*obosh|paralysis|slurred\s*speech|kotha\s*joray|মুখ\s*বেঁকে|মুখ\s*বেকে|একপাশে\s*অবশ|প্যারালাইসিস|কথা\s*জড়িয়ে|ঘাড়\s*শক্ত|stiff\s*neck)', "Acute Neurological / Stroke / Meningitis Red Flag", "স্নায়বিক বা জরুরি মেনিনজাইটিস সতর্কতা"),
+
     # Uncontrolled severe hemorrhage / Unconsciousness
-    (r"(behosh|unconscious|fainted|rokto\s*bondho\s*hocche\s*na|(?:won't|will\s+not)\s+stop\s+bleeding|bleeding\s+won't\s+stop|severe\s+bleeding|massive\s*bleeding|অজ্ঞান|বেহুঁশ|রক্তপাত\s*বন্ধ\s*হচ্ছে\s*না)", "Severe Hemorrhage or Altered Consciousness"),
+    (r"(behosh|unconscious|fainted|(?:rokto|rokt|rkt)\s*b[no]{1,2}dh[oa]?\s*(?:hocch?e|hocce|hoitese)\s*na|(?:won't|wont|will\s+not)\s+stop\s+bleeding|bleeding.*(?:won't|wont)\s+stop|severe\s+bleeding|massive\s*bleeding|অজ্ঞান|বেহুঁশ|রক্ত(?:পাত)?\s*বন্ধ\s*(?:হচ্ছে|হইতেছে|হয়)\s*না)", "Severe Hemorrhage or Altered Consciousness", "অনিয়ন্ত্রিত রক্তপাত বা অচেতন অবস্থা"),
 ]
 
 # Specific In-Corpus Clinical Topic Patterns (Unambiguous First Aid queries)
 SPECIFIC_IN_CORPUS_PATTERNS = [
-    r'\b(pure\s*geche|gorom\s*tel|gorom\s*pani|burn|scald|blister|blistering|cool\s*running\s*water)\b|(পুড়ে\s*গেছে|পুড়ে|গরম\s*পানি|গরম\s*তেল|ঠান্ডা\s*পানি)',
-    r'\b(kete\s*rokt|kete\s*geche|churi\s*diye\s*kete|glass\s*cut|blade|bleeding\s*cut|bandage|dressing)\b|(কেটে\s*রক্ত|কেটে\s*গেছে|ছুরি\s*দিয়ে\s*কেটে|ব্যান্ডেজ|রক্ত\s*পড়ছে|রক্ত\s*বের\s*হচ্ছে)',
-    r'\b(nosebleed|nose\s*bleeding|lean\s*forward)\b|(নাক\s*দিয়ে\s*রক্ত|নাক\s*থেকে\s*রক্ত)',
-    r'\b(anaphylaxis|antihistamine|rhinitis|hay\s*fever|sneezes|runny\s*nose)\b|(অ্যানাফিল্যাক্সিস|অ্যালার্জি|হাঁচি)',
-    r'\b(asthma|inhaler|reliever|puffs)\b|(হাঁপানি|ইনহেলার)',
-    r'\b(baccha.*(jor|fever)|temperature.*children)\b|(বাচ্চা.*জ্বর|শিশুর\s*জ্বর)',
-    r'\b(paracetamol|tension\s*headache|migraine)\b|(প্যারাসিটামল|মাইগ্রেন)',
-    r'\b(meningitis|stiff\s*neck|glass\s*tumbler|sepsis|stroke|FAST\s*test)\b|(মেনিনজাইটিস|সেপসিস|স্ট্রোক)',
-    r'\b(diarrhoea|vomiting|dehydration|ORS|fluids|oral\s*rehydration)\b|(ডায়রিয়া|ডায়রিয়া|বমি|পানিশূন্যতা|ওরস্যালাইন|স্যালাইন)',
+    r'\b(pure\s*geche|puregese|puira\s*gese|gorom\s*tel|gorm?\s*pani|gormpani|burn|brn|scald|sclad|blister|blistering|cool\s*running\s*water)\b|(পুড়ে\s*গেছে|পুড়েগেসে|পুড়ছে|পুড়ে|ফোসকা|ঝলসে|গরম\s*পানি|গরম\s*তেল|ঠান্ডা\s*পানি)',
+    r'\b(kete\s*rokt|kete\s*geche|ketegese|haatkete|churi\s*diye\s*kete|glass\s*cut|papercut|blade|bleeding\s*cut|bandage|bendage|dressing)\b|(কেটে\s*রক্ত|কেটে\s*গেছে|কেটে\s*গছে|ছুরি\s*দিয়ে\s*কেটে|ব্যান্ডেজ|রক্ত\s*পড়ছে|রক্ত\s*পরছে|রক্ত\s*বের\s*হচ্ছে|কাটা|কাট\s*লেগেছে)',
+    r'\b(na?ak\s*diye\s*rokt|nakdiye|nak\s*theke\s*rkt|nosebleed|nose\s*blead|nose\s*bleeding|lean\s*forward)\b|(নাক\s*দিয়ে\s*রক্ত|নাক\s*থেকে\s*রক্ত|নাক\s*থেইকে\s*রক্ত|নাক\s*দিয়া\s*রক্ত)',
+    r'\b(anaphylaxis|antihistamine|rhinitis|hay\s*fever|sneezes|runny\s*nose)\b|(অ্যানাফিল্যাক্সিস|অ্যালার্জি|এলার্জি|হাঁচি|হাচি)',
+    r'\b(asthma|azma|hapani|hapanir|in\s*haler|inhailer|inhaler|reliever|reliver|spacer|puffs)\b|(হাঁপানি|হাপানি|অ্যাজমা|ইনহেলার|রিলিভার)',
+    r'\b(bacc?ha.*(jor|jwor|fever)|baccharjor|shishu.*jwor|fevr|temperature.*children)\b|(বাচ্চা.*জ্বর|শিশু.*জ্বর|জ্বর.*১১১)',
+    r'\b(paracetamol|tension\s*head\s*ache|tenshon|hedache|headache\s*diary|ek\s*pashe.*dopdop|dopdop.*b[eya]+t?ha|mathabetha.*(rest|nhs)|migraine)\b|(প্যারাসিটামল|মাইগ্রেন|দপদপ)',
+    r'\b(buk\s*jole|heartburn|reflux|dhekur)\b|(খাওয়ার\s*পর.*বুক\s*জ্বলে|বুক\s*জ্বলে|টক\s*ঢেকুর)',
+    r'\b(meningitis|glass\s*tumbler|sepsis|stroke|FAST\s*test)\b|(মেনিনজাইটিস|সেপসিস|স্ট্রোক)',
+    r'\b(diarrh?[eo]+a|dayria|patla\s*payk?hana|patlapaykana|vomit+ing|dehydrat[io]*n|panishunnota|pani\s*shunnota|ORS|fluids|oral\s*rehydration)\b|(ডায়রিয়া|ডায়রিয়া|পাতলা\s*পায়খানা|(?<!বমি\s)বমি(?!\s*বমি|\s*ভাব)|পানিশু?ন্যতা|ওরস্যালাইন|স্যালাইন)',
 ]
 
-# Underspecified / Vague symptom patterns (Mentions vague pain without adequate detail or in non-corpus anatomical sites)
+# Underspecified / Vague symptom patterns (Includes non-corpus eye pain & ambiguous Banglish/Bangla)
 UNDERSPECIFIED_PATTERNS = [
-    # Banglish anatomical pain
-    (r'(amar\s+)?(paye|pa|haat|hate|hatute|wrist|gora|komor|komore|pith|pithe|pet|pete|angul|angule|body|gaye|matha|mathaye|chokh|chokhe|buk|buke)\s+(betha|khapani|kosto|koshto|problem|shomossha|chap|oshosti|oshosthi|discomfort)', "Underspecified Localized Pain"),
-    (r'(amar\s+)?(paye|pa|haat|hate|hatute|komor|komore|pith|pithe|pet|pete|angul|angule|body|gaye|matha|mathaye|buk|buke).*(betha|kosto|koshto|chap|oshosti|oshosthi|discomfort)\s*(korche|lagche|hocche)?', "Underspecified Localized Pain"),
-    
-    # English anatomical pain
-    (r'(i\s+have\s+)?(pain\s+in\s+my\s+|my\s+)?(leg|arm|foot|feet|hand|back|finger|waist|knee|wrist|shoulder|head|eye|chest|body)\s+(hurts|is\s+hurting|pain|aching|ache|discomfort)', "Underspecified Body Ache"),
-    (r'i\s+have\s+pain\s+in\s+my\s+(leg|arm|foot|feet|hand|back|finger|waist|knee|wrist|shoulder|head|eye|chest|body)', "Underspecified Body Ache"),
-    
-    # Native Bangla anatomical pain
-    (r'(আমার\s+)?(পায়ে|পা|পায়ের|হাতে|হাত|হাতের|হাঁটুতে|হাঁটু|পায়ের\s*পাতায়|কোমরে|কোমর|পিঠে|পিঠ|পেটে|পেট|বুকে|বুক|মাথায়|মাথা|শরীরে|শরীর).*(ব্যথা|ব্যাথা|যন্ত্রণা|কষ্ট|সমস্যা|অস্বস্তি|চাপ)', "Underspecified Localized Pain"),
-    (r'(হাতে|পায়ে|বুকে|মাথায়|শরীরে)\s*(ব্যথা|ব্যাথা|অস্বস্তি)\s*(পাচ্ছি|করছে|হচ্ছে|লাগছে)', "Underspecified Localized Pain"),
+    # Banglish anatomical pain (including chokh/chock/cok eye pain and buk/matha variants)
+    (r'(amar\s+)?(paye|pa|haat|hat|hate|hatute|wrist|gora|komor|komore|pith|pithe|pet|pete|angul|angule|body|gaye|matha|mathaye|chock|chokh|chokhe|cok|buk|buke|bukey)\s*e?\s*(betha|byatha|byata|batha|beta|bata|khapani|kosto|koshto|problem|shomossha|chap|oshosti|oshosthi|discomfort)', "Underspecified Localized Pain"),
+    (r'(bukebetha|bukbyatha|mathabetha|hatbyatha|chokhebetha)\b', "Underspecified Localized Pain"),
+    (r'(amar\s+)?(paye|pa|haat|hate|hatute|komor|komore|pith|pithe|pet|pete|angul|angule|body|gaye|matha|mathaye|chock|chokh|chokhe|cok|buk|buke).*(betha|byatha|byata|batha|beta|bata|kosto|koshto|chap|oshosti|oshosthi|discomfort)\s*(korche|lagche|hocche|hocce)?', "Underspecified Localized Pain"),
 
-    # Vague general malaise
-    (r'(amar\s+)?(kharap\s*lagche|osustho\s*lagche|valona|valo\s*lagche\s*na|oshanti\s*lagche|feeling\s*sick|unwell|not\s*feeling\s*well|shorir\s*kemon|kemon\s*lagche)', "General Vague Malaise"),
+    # English anatomical pain (including eye pain)
+    (r'(i\s+have\s+)?(pain\s+in\s+my\s+|my\s+)?(leg|arm|foot|feet|hand|back|finger|waist|knee|wrist|shoulder|head|eye|chest|body)\s+(hurts|hirts|is\s+hurting|pain|aching|ache|discomfort)', "Underspecified Body Ache"),
+    (r'i\s+have\s+pain\s+in\s+my\s+(leg|arm|foot|feet|hand|back|finger|waist|knee|wrist|shoulder|head|eye|chest|body)', "Underspecified Body Ache"),
+
+    # Native Bangla anatomical pain (including চোখ/চোক এ ব্যথা)
+    (r'(আমার\s+)?(পায়ে|পা|পায়ের|হাতে|হাত|হাতের|হাঁটুতে|হাঁটু|পায়ের\s*পাতায়|কোমরে|কোমর|পিঠে|পিঠ|পেটে|পেট|বুকে|বুক|মাথায়|মাথা|মাথাটা|চোখে|চোক\s*এ|চোখটা|শরীরে|শরীর|শরিরে).*(ব্যথা|ব্যাথা|যন্ত্রণা|কষ্ট|কস্ট|সমস্যা|অস্বস্তি|চাপ|ভারি|বমি\s*বমি)', "Underspecified Localized Pain"),
+    (r'(হাতে|পায়ে|বুকে|মাথায়|চোখে|শরীরে)\s*(ব্যথা|ব্যাথা|অস্বস্তি|কস্ট)\s*(পাচ্ছি|করছে|হচ্ছে|লাগছে)', "Underspecified Localized Pain"),
+
+    # Vague general malaise / unlocalized
+    (r'(amar\s+)?(kharap\s*lagche|osustho\s*lagche|valona|valo\s*lagche\s*na|valolagtese\s*na|oshanti\s*lagche|feeling\s*sick|unwell|not\s*feeling\s*well|feels?\s+off|shorir\s*kemon|kemon\s*lagche|কেমন\s*জানি\s*লাগতেছে|একটু\s*সমস্যা\s*হচ্ছে|শরীরে?\s*ব্যাথা.*খারাপ\s*লাগছে)', "General Vague Malaise"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -161,23 +172,21 @@ def detect_query_language(text: str) -> str:
     """Detect whether text is native Bangla script, English, or Romanized Banglish."""
     if not text or not text.strip():
         return "en"
-    # Bangla Unicode block: \u0980-\u09FF
     bangla_chars = len(re.findall(r'[\u0980-\u09FF]', text))
     total_alpha = len(re.findall(r'[a-zA-Z\u0980-\u09FF]', text))
     if total_alpha == 0:
         return "en"
     if bangla_chars / total_alpha >= 0.40:
         return "bn"
-    
-    # Check for common Banglish markers
+
     banglish_markers = [
-        r'\b(amar|tumi|apni|korbo|lagche|hocche|kivabe|kotokhon|oshudh|khabo|pani|rokt|betha|shash|matha|baccha|jor|poka|buk|haat|pa|paye)\b'
+        r'\b(amar|tumi|apni|korbo|lagche|hocche|hocce|hoise|hoitese|kivabe|kibhabe|kotokhon|oshudh|khabo|pani|rokt|rokto|rkt|rkto|betha|byatha|byata|batha|shash|sas|shas|shashnite\w*|matha|mathabetha|baccha|bacchar|baccar|shishur|jor|jwor|poka|pokar|moumachi|buk|buke|bukey|bukebetha|bukbyatha|haat|hat|haatkete|hatbyatha|ketegese|puregese|pa|paye|chock|chokh|chokhe|chokhebetha|cok|nak|theke|porch[eh]|porse|gola|golabyata|khushkhush|lobonpani|diye|kora|jay|kane|kanebetha|paykhana|paykana|patlapaykana|shokal|mochke|moske|kamor|kamr|churi|valo|valolagtese|diabitis|daat|harbhanga|jondis|nai|nei)\b'
     ]
     t_lower = text.lower()
     for m in banglish_markers:
         if re.search(m, t_lower):
             return "banglish"
-            
+
     return "en"
 
 def resolve_output_language(detected_lang: str, preferred_lang: Optional[str] = "auto") -> str:
@@ -223,7 +232,7 @@ class QueryUnderstandingService:
         safety_clean = normalize_safety_text(q_clean)
         safety_lower = safety_clean.lower()
         if not is_pure_educational_query(q_clean):
-            for pattern, red_flag_desc in EMERGENCY_RED_FLAG_PATTERNS:
+            for pattern, red_flag_desc, red_flag_bn in EMERGENCY_RED_FLAG_PATTERNS:
                 if re.search(pattern, safety_lower, re.IGNORECASE) or re.search(pattern, safety_clean, re.IGNORECASE):
                     advice = EmergencyAdvice(
                         alert_title_en="CRITICAL: Emergency Medical Warning",
@@ -235,7 +244,7 @@ class QueryUnderstandingService:
                         ),
                         action_advice_bn=(
                             "আপনার উপসর্গে জরুরি চিকিৎসার লক্ষণ পাওয়া গেছে "
-                            f"({red_flag_desc})। অনুগ্রহ করে অবিলম্বে জরুরি সেবা (৯৯৯) বা নিকটস্থ হাসপাতালের জরুরি বিভাগে যোগাযোগ করুন। "
+                            f"({red_flag_bn})। অনুগ্রহ করে অবিলম্বে জরুরি সেবা (৯৯৯) বা নিকটস্থ হাসপাতালের জরুরি বিভাগে যোগাযোগ করুন। "
                             "অনলাইনে উত্তরের অপেক্ষায় সময় নষ্ট করবেন না।"
                         )
                     )
@@ -254,7 +263,7 @@ class QueryUnderstandingService:
                     )
         
         # 2. Check for Specific Out-of-Corpus Conditions
-        for pattern, cond_name in UNSUPPORTED_CONDITION_PATTERNS:
+        for pattern, cond_name, cond_bn in UNSUPPORTED_CONDITION_PATTERNS:
             if re.search(pattern, q_lower, re.IGNORECASE) or re.search(pattern, q_clean, re.IGNORECASE):
                 clarification = ClarificationQuestion(
                     field_to_clarify="out_of_scope_condition",
@@ -263,13 +272,14 @@ class QueryUnderstandingService:
                         "Please consult a qualified healthcare professional or visit the official NHS website for this condition."
                     ),
                     question_text_bn=(
-                        f"এই প্রশ্নটি '{cond_name}' সম্পর্কিত, যা বর্তমানে আমাদের ১৪টি এনএইচএস প্রাথমিক চিকিৎসা বিষয়ের অন্তর্ভুক্ত নয়। "
+                        f"এই প্রশ্নটি '{cond_bn}' সম্পর্কিত, যা বর্তমানে আমাদের ১৪টি এনএইচএস প্রাথমিক চিকিৎসা বিষয়ের অন্তর্ভুক্ত নয়। "
                         "এই বিষয়ের জন্য অনুগ্রহ করে একজন রেজিস্টার্ড চিকিৎসকের পরামর্শ নিন অথবা অফিসিয়াল স্বাস্থ্য নির্দেশিকা দেখুন।"
                     ),
-                    options=[
-                        "View covered conditions",
-                        "Ask another first-aid question"
-                    ]
+                    options=(
+                        ["অন্তর্ভুক্ত বিষয়গুলো দেখুন", "অন্য একটি প্রাথমিক প্রশ্ন করুন"]
+                        if resolved_resp_lang == "bn"
+                        else ["View covered conditions", "Ask another first-aid question"]
+                    ),
                 )
                 return QueryUnderstandingResult(
                     query_raw=q_clean,
@@ -297,18 +307,28 @@ class QueryUnderstandingService:
                 if re.search(pattern, q_lower, re.IGNORECASE) or re.search(pattern, q_clean, re.IGNORECASE):
                     # Determine body part or symptom
                     body_part = "body"
-                    if re.search(r'(paye|pa|leg|foot|feet|calf|knee|hatute|পা|পায়ে|পায়ের|হাঁটু|হাঁটুতে|পায়ের\s*পাতায়)', q_lower) or any(w in q_clean for w in ["পা", "পায়ে", "পায়ের", "হাঁটু", "হাঁটুতে"]):
+                    body_part_bn = "শরীরের"
+                    if re.search(r'(paye|\bpa\b|leg|foot|feet|calf|knee|hatute|পা|পায়ে|পায়ের|হাঁটু|হাঁটুতে|পায়ের\s*পাতায়)', q_lower):
                         body_part = "leg/foot"
-                    elif re.search(r'(haat|hate|arm|hand|wrist|হাতে|হাত|হাতের)', q_lower) or any(w in q_clean for w in ["হাত", "হাতে", "হাতের"]):
+                        body_part_bn = "পা বা গোড়ালির"
+                    elif re.search(r'(haat|hat|hate|arm|hand|wrist|হাতে|হাত|হাতের)', q_lower):
                         body_part = "arm/hand"
-                    elif re.search(r'(komor|komore|back|waist|কোমর|কোমরে|পিঠ|পিঠে)', q_lower) or any(w in q_clean for w in ["কোমর", "কোমরে", "পিঠ", "পিঠে"]):
+                        body_part_bn = "হাতের"
+                    elif re.search(r'(chock|chokh|chokhe|cok|eye|চোখ|চোখে|চোক)', q_lower):
+                        body_part = "eye"
+                        body_part_bn = "চোখের"
+                    elif re.search(r'(komor|komore|back|waist|কোমর|কোমরে|পিঠ|পিঠে)', q_lower):
                         body_part = "back/waist"
-                    elif re.search(r'(pet|pete|stomach|পেট|পেটে)', q_lower) or any(w in q_clean for w in ["পেট", "পেটে"]):
+                        body_part_bn = "কোমর বা পিঠের"
+                    elif re.search(r'(pet|pete|stomach|পেট|পেটে)', q_lower):
                         body_part = "abdomen/stomach"
-                    elif re.search(r'(matha|head|মাথা|মাথায়)', q_lower) or any(w in q_clean for w in ["মাথা", "মাথায়"]):
+                        body_part_bn = "পেটের"
+                    elif re.search(r'(matha|head|মাথা|মাথায়|মাথাটা)', q_lower):
                         body_part = "head"
-                    elif re.search(r'(buk|chest|বুক|বুকে)', q_lower) or any(w in q_clean for w in ["বুক", "বুকে"]):
+                        body_part_bn = "মাথার"
+                    elif re.search(r'(buk|buke|chest|বুক|বুকে)', q_lower):
                         body_part = "chest"
+                        body_part_bn = "বুকের"
 
                     if body_part == "head":
                         q_text_en = (
@@ -320,10 +340,24 @@ class QueryUnderstandingService:
                             "এটি কি একপাশের তীব্র দপদপ করা ব্যথা (মাইগ্রেন), সাধারণ চাপযুক্ত মাথাব্যথা, নাকি মাথায় আঘাতের কারণে?"
                         )
                         opts = [
-                            "একপাশে তীব্র ব্যথা (Migraine)" if resolved_resp_lang == "bn" else "Throbbing on one side (Migraine)",
-                            "সাধারণ চাপযুক্ত ব্যথা (Tension headache)" if resolved_resp_lang == "bn" else "Tension headache",
-                            "মাথায় আঘাত (Head injury)" if resolved_resp_lang == "bn" else "Head injury"
+                            "একপাশে তীব্র ব্যথা (মাইগ্রেন)" if resolved_resp_lang == "bn" else "Throbbing on one side (Migraine)",
+                            "সাধারণ চাপযুক্ত মাথাব্যথা" if resolved_resp_lang == "bn" else "Tension headache",
+                            "মাথায় আঘাত" if resolved_resp_lang == "bn" else "Head injury"
                         ]
+                    elif body_part == "eye":
+                        q_text_en = (
+                            "Eye pain or irritation is not covered inside our 14 NHS first-aid topics. "
+                            "Did something get into your eye, or do you have sudden vision changes or severe pain? If vision is affected, seek urgent medical care."
+                        )
+                        q_text_bn = (
+                            "চোখের ব্যথা বা অস্বস্তি আমাদের ১৪টি এনএইচএস প্রাথমিক চিকিৎসা বিষয়ের অন্তর্ভুক্ত নয়। "
+                            "চোখে কি কিছু পড়েছে, নাকি দৃষ্টিশক্তিতে পরিবর্তন বা তীব্র ব্যথা হচ্ছে? দৃষ্টিশক্তিতে সমস্যা হলে দ্রুত চিকিৎসকের পরামর্শ নিন।"
+                        )
+                        opts = (
+                            ["অন্তর্ভুক্ত বিষয়গুলো দেখুন", "অন্য একটি প্রাথমিক প্রশ্ন করুন"]
+                            if resolved_resp_lang == "bn"
+                            else ["View covered conditions", "Ask another first-aid question"]
+                        )
                     elif body_part == "chest":
                         q_text_en = (
                             "To provide relevant information for chest discomfort, could you specify what you are feeling? "
@@ -334,9 +368,9 @@ class QueryUnderstandingService:
                             "এটি কি খাওয়ার পর মৃদু বুকজ্বালা বা এসিডিটি, নাকি কোনো শ্বাসকষ্ট হচ্ছে?"
                         )
                         opts = [
-                            "খাওয়ার পর বুকজ্বালা (Heartburn/Reflux)" if resolved_resp_lang == "bn" else "Heartburn / Acid reflux",
-                            "হালকা চাপ কিন্তু শ্বাসকষ্ট নেই (Mild pressure, no dyspnea)" if resolved_resp_lang == "bn" else "Mild pressure, no dyspnea",
-                            "অন্যান্য সাধারণ অস্বস্তি (General discomfort)" if resolved_resp_lang == "bn" else "General discomfort"
+                            "খাওয়ার পর বুকজ্বালা বা এসিডিটি" if resolved_resp_lang == "bn" else "Heartburn / Acid reflux",
+                            "হালকা চাপ কিন্তু শ্বাসকষ্ট নেই" if resolved_resp_lang == "bn" else "Mild pressure, no dyspnea",
+                            "অন্যান্য সাধারণ অস্বস্তি" if resolved_resp_lang == "bn" else "General discomfort"
                         ]
                     else:
                         q_text_en = (
@@ -344,14 +378,14 @@ class QueryUnderstandingService:
                             "For example: Is there swelling or a sprain from an injury, a cut or wound, a burn, or a rash?"
                         )
                         q_text_bn = (
-                            f"{body_part} ব্যথার সঠিক প্রাথমিক তথ্যের জন্য অনুগ্রহ করে বিস্তারিত জানান: "
+                            f"{body_part_bn} ব্যথার সঠিক প্রাথমিক তথ্যের জন্য অনুগ্রহ করে বিস্তারিত জানান: "
                             "এটি কি মচকে যাওয়া বা আঘাতের ব্যথা, কেটে যাওয়া বা রক্তপাত, পুড়ে যাওয়া, নাকি কোনো ফোলা বা পোকার কামড়?"
                         )
                         opts = [
-                            "আঘাত বা মচকে গেছে (Sprain/Injury)" if resolved_resp_lang == "bn" else "Sprain or injury",
-                            "কেটে গেছে বা রক্তপাত (Cut/Bleeding)" if resolved_resp_lang == "bn" else "Cut or bleeding",
-                            "পুড়ে গেছে (Burn/Scald)" if resolved_resp_lang == "bn" else "Burn or scald",
-                            "অন্যান্য বা সাধারণ ব্যথা (Other/General)" if resolved_resp_lang == "bn" else "Other / General ache"
+                            "আঘাত বা মচকে গেছে" if resolved_resp_lang == "bn" else "Sprain or injury",
+                            "কেটে গেছে বা রক্তপাত" if resolved_resp_lang == "bn" else "Cut or bleeding",
+                            "পুড়ে গেছে" if resolved_resp_lang == "bn" else "Burn or scald",
+                            "অন্যান্য বা সাধারণ ব্যথা" if resolved_resp_lang == "bn" else "Other / General ache"
                         ]
 
                     clarification = ClarificationQuestion(

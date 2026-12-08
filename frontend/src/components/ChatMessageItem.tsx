@@ -16,11 +16,12 @@ import { Message, RetrievalOutcomeState, RetrievedEvidenceChunk } from '../types
 import { EvidenceCard } from './EvidenceCard';
 import { CitationLink } from './CitationLink';
 import { AudioPlayButton } from './AudioPlayButton';
-import { OUTCOME_LABELS, UI_STRINGS, resolveUiLang } from '../i18n';
+import { OUTCOME_LABELS, UI_STRINGS, UiLang, resolveUiLang } from '../i18n';
 import { cadenceForTurn, fetchPrototypeAudioUrl } from '../services/voiceClient';
 
 interface ChatMessageItemProps {
   message: Message;
+  preferredUiLang?: UiLang;
   onSelectOption?: (text: string) => void;
   onOpenSpecs?: () => void;
   onResetQuestion?: () => void;
@@ -87,6 +88,7 @@ function extractUrgentWarnings(evidence: RetrievedEvidenceChunk[]): string[] {
 
 export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
   message,
+  preferredUiLang,
   onSelectOption,
   onOpenSpecs,
   onResetQuestion,
@@ -95,6 +97,9 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
   voiceEnabled = true,
   voiceOnline = true,
 }) => {
+  const activeUiLang: UiLang =
+    preferredUiLang || resolveUiLang(message.responseLanguage || message.queryUnderstanding?.resolved_response_language);
+  const strings = UI_STRINGS[activeUiLang];
   const isUser = message.sender === 'user';
   const [showEvidence, setShowEvidence] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
@@ -142,7 +147,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-teal-800 dark:text-teal-300">
               <ShieldCheck className="w-4 h-4" />
-              Voice Provenance Comparison
+              {strings.provenanceHeading}
             </span>
             <span className="text-[11px] text-stone-400 dark:text-slate-500">{message.timestamp}</span>
           </div>
@@ -157,7 +162,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
           <div className="grid sm:grid-cols-2 gap-3">
             <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-900/70 bg-amber-50/40 dark:bg-amber-950/20 space-y-2">
               <div className="text-xs font-semibold text-amber-900 dark:text-amber-300">
-                1. Authentic Original Recording
+                {strings.origClipTitle}
               </div>
               {auditOrigUrl ? (
                 <audio controls autoPlay src={auditOrigUrl} className="w-full h-9" />
@@ -169,13 +174,13 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white text-xs font-semibold"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  <span>{voiceOnline ? 'Load Original Clip' : 'Voice Offline'}</span>
+                  <span>{voiceOnline ? strings.loadOrig : strings.voiceOfflineBtn}</span>
                 </button>
               )}
             </div>
             <div className="p-3 rounded-xl border border-teal-200 dark:border-teal-900/70 bg-teal-50/40 dark:bg-teal-950/20 space-y-2">
               <div className="text-xs font-semibold text-teal-900 dark:text-teal-300">
-                2. IndicF5 AI Synthetic Tribute
+                {strings.synthClipTitle}
               </div>
               {auditSynthUrl ? (
                 <audio controls autoPlay src={auditSynthUrl} className="w-full h-9" />
@@ -187,7 +192,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white text-xs font-semibold"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  <span>{voiceOnline ? 'Load AI Attribution Clip' : 'Voice Offline'}</span>
+                  <span>{voiceOnline ? strings.loadSynth : strings.voiceOfflineBtn}</span>
                 </button>
               )}
             </div>
@@ -198,8 +203,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
   }
 
   const qu = message.queryUnderstanding;
-  const uiLang = resolveUiLang(message.responseLanguage || qu?.resolved_response_language);
-  const strings = UI_STRINGS[uiLang];
+  const uiLang: UiLang = activeUiLang;
   const policy = message.evidencePresentationPolicy || 'SHOW_GROUNDING_CARDS';
   const outcome: RetrievalOutcomeState = message.outcomeState || 'SUPPORTED_RETRIEVAL';
   const assessment = message.confidenceAssessment;
@@ -244,11 +248,11 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
 
   const handleOptionClick = (opt: string) => {
     const low = opt.toLowerCase();
-    if (low.includes('view covered conditions') && onOpenSpecs) {
+    if ((low.includes('view covered conditions') || opt.includes('অন্তর্ভুক্ত বিষয়')) && onOpenSpecs) {
       onOpenSpecs();
       return;
     }
-    if (low.includes('ask another') && onResetQuestion) {
+    if ((low.includes('ask another') || opt.includes('অন্য একটি')) && onResetQuestion) {
       onResetQuestion();
       return;
     }
@@ -292,7 +296,9 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
                   ? uiLang === 'bn'
                     ? qu.emergency_advice.alert_title_bn
                     : qu.emergency_advice.alert_title_en
-                  : 'Potential Medical Emergency'}
+                  : uiLang === 'bn'
+                    ? 'সম্ভাব্য জরুরি স্বাস্থ্য ঝুঁকি'
+                    : 'Potential Medical Emergency'}
               </span>
             </div>
             <p className="text-sm leading-relaxed text-red-50">{primaryEmergencyText}</p>
@@ -401,6 +407,11 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
               </div>
             ) : hasGroundedAnswer ? (
               <div className="space-y-3">
+                {uiLang === 'bn' && (
+                  <p className="text-xs font-medium text-teal-800 dark:text-teal-300 bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200/60 dark:border-teal-900 rounded-lg px-2.5 py-1.5">
+                    {strings.englishVerbatimNotice}
+                  </p>
+                )}
                 <div className="text-sm leading-relaxed text-stone-800 dark:text-slate-200 whitespace-pre-line">
                   {cleanedGuidance}
                 </div>
@@ -433,6 +444,11 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
               </div>
             ) : !qu?.clarification_question && !isAbstention && evidence.length > 0 ? (
               <div className="space-y-3">
+                {uiLang === 'bn' && (
+                  <p className="text-xs font-medium text-teal-800 dark:text-teal-300 bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200/60 dark:border-teal-900 rounded-lg px-2.5 py-1.5">
+                    {strings.englishVerbatimNotice}
+                  </p>
+                )}
                 <div className="text-sm leading-relaxed text-stone-800 dark:text-slate-200 whitespace-pre-line">
                   <span className="font-semibold">[1] {evidence[0].source_title}:</span>{'\n'}
                   {evidence[0].text}
@@ -457,7 +473,11 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
                   <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400" />
                   <span>{strings.abstentionTitle}</span>
                 </div>
-                <p>{cleanedGuidance || assessment?.summary_reason || message.text}</p>
+                <p>
+                  {uiLang === 'bn' && (!cleanedGuidance || /no relevant clinical evidence|abstention/i.test(cleanedGuidance))
+                    ? strings.abstentionFallback
+                    : cleanedGuidance || assessment?.summary_reason || message.text}
+                </p>
               </div>
             ) : null}
 
@@ -532,6 +552,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
             cadence={cadenceForTurn(message.nextAction)}
             variant="block"
             voiceOnline={voiceOnline}
+            uiLang={uiLang}
           />
         )}
 
@@ -539,7 +560,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
         {showEvidence && evidence.length > 0 && !isEmergency && (
           <div className="grid grid-cols-1 gap-3 pt-1">
             {evidence.map((chunk, idx) => (
-              <EvidenceCard key={chunk.chunk_id || idx} chunk={chunk} isTopRank={idx === 0} />
+              <EvidenceCard key={chunk.chunk_id || idx} chunk={chunk} isTopRank={idx === 0} uiLang={uiLang} />
             ))}
           </div>
         )}

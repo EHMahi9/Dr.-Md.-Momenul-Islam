@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState, KeyboardEvent } from 'react';
 import { Send, Loader2, Mic, MicOff, Volume2, VolumeX } from 'lucide-react';
+import { INPUT_STRINGS, UiLang } from '../i18n';
 
 interface ChatInputProps {
   onSendMessage: (msg: string, preferredLang: string) => void;
   isLoading: boolean;
+  uiLang: UiLang;
   responseLang: 'auto' | 'bn' | 'en';
   onResponseLangChange: (lang: 'auto' | 'bn' | 'en') => void;
   voiceEnabled: boolean;
@@ -26,6 +28,7 @@ interface BrowserSpeechRecognition {
 export const ChatInput: React.FC<ChatInputProps> = ({
   onSendMessage,
   isLoading,
+  uiLang,
   responseLang,
   onResponseLangChange,
   voiceEnabled,
@@ -35,6 +38,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   const [isRecording, setIsRecording] = useState(false);
   const [micNote, setMicNote] = useState<string | null>(null);
   const recRef = useRef<BrowserSpeechRecognition | null>(null);
+  const s = INPUT_STRINGS[uiLang];
 
   useEffect(() => {
     return () => {
@@ -76,7 +80,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     };
     const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SR) {
-      setMicNote('Speech dictation is unavailable in this browser.');
+      setMicNote(s.micUnavailable);
       return;
     }
     if (isRecording && recRef.current) {
@@ -96,7 +100,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     };
     rec.onerror = () => {
       setIsRecording(false);
-      setMicNote('Microphone permission denied or unavailable.');
+      setMicNote(s.micDenied);
     };
     rec.onend = () => setIsRecording(false);
     recRef.current = rec;
@@ -116,7 +120,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
             onChange={(e) => setInput(e.target.value.slice(0, MAX_INPUT_CHARS))}
             onKeyDown={handleKeyDown}
             maxLength={MAX_INPUT_CHARS}
-            placeholder="Ask a first-aid question in English, বাংলা, or Banglish..."
+            placeholder={s.placeholder}
             rows={2}
             disabled={isLoading}
             className="w-full resize-none bg-transparent text-sm text-stone-900 dark:text-slate-100 px-1.5 py-1 focus:outline-none placeholder:text-stone-400 dark:placeholder:text-slate-500 disabled:opacity-50"
@@ -145,7 +149,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                         : 'text-stone-500 dark:text-slate-400 hover:text-stone-800 dark:hover:text-white'
                     }`}
                   >
-                    {langOpt === 'auto' ? 'Auto' : langOpt === 'bn' ? 'বাংলা' : 'EN'}
+                    {langOpt === 'auto' ? (uiLang === 'bn' ? 'স্বয়ংক্রিয়' : 'Auto') : langOpt === 'bn' ? 'বাংলা' : 'EN'}
                   </button>
                 ))}
               </div>
@@ -159,7 +163,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                     ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border-teal-200 dark:border-teal-800'
                     : 'bg-stone-100 dark:bg-slate-800 text-stone-400 dark:text-slate-500 border-stone-200 dark:border-slate-700'
                 }`}
-                title={voiceEnabled ? 'Voice playback player shown' : 'Voice playback hidden'}
+                title={voiceEnabled ? s.voiceShownTitle : s.voiceHiddenTitle}
               >
                 {voiceEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
               </button>
@@ -176,13 +180,13 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                 type="button"
                 onClick={handleToggleMic}
                 disabled={isLoading}
-                aria-label={isRecording ? 'Stop voice dictation' : 'Dictate question'}
+                aria-label={isRecording ? s.stopDictation : s.dictateTitle}
                 className={`p-2 rounded-xl border transition-colors ${
                   isRecording
                     ? 'bg-rose-600 text-white border-rose-600 animate-pulse'
                     : 'bg-stone-50 dark:bg-slate-800 text-stone-600 dark:text-slate-300 border-stone-200 dark:border-slate-700 hover:border-teal-500'
                 }`}
-                title="Voice dictation"
+                title={s.dictateTitle}
               >
                 {isRecording ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
               </button>
@@ -197,7 +201,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                 ) : (
                   <>
                     <Send className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Ask</span>
+                    <span className="hidden sm:inline">{s.ask}</span>
                   </>
                 )}
               </button>
@@ -205,7 +209,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           </div>
         </form>
         <p className="text-center text-[10.5px] text-stone-400 dark:text-slate-500 mt-1.5">
-          General NHS first-aid information only · Not a diagnosis · Call 999 in emergencies
+          {s.footerDisclaimer}
         </p>
       </div>
     </div>

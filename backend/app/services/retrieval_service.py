@@ -21,33 +21,44 @@ except ImportError:
 from app.core.config import FROZEN_NHS_CORPUS_MANIFEST_SHA256, settings, is_production_environment
 from app.schemas.api_models import RetrievedEvidenceChunk
 
-# Track A Unicode-Safe Procedural Normalization (Frozen Candidate)
+# Track A Unicode-Safe Procedural Normalization (typo & multilingual expanded, zero OOC contamination)
 TRACK_A_MAPPINGS = [
-    (r'(?:\b|(?<=^)|(?<=\s))(pura|pure|pora|pore|burn|burns|scald|scalds|blister)(?:\b|(?=$)|(?=\s|[.,?!]))|(পুড়ে|পোড়া|ফোস্কা)', 
-     'burns scalds cool running water first aid'),
-    (r'(?:\b|(?<=^)|(?<=\s))(kete|kata|katse|rokt|rokto|bleeding|bleed|cut|cuts|graze|grazes|antiseptic)(?:\b|(?=$)|(?=\s|[.,?!]))|(কাটা|রক্ত|রক্তপাত|জীবাণুনাশক)', 
-     'cuts grazes bleeding pressure clean dressing wound'),
-    (r'(?:\b|(?<=^)|(?<=\s))(shash|shash\s*kosto|shash\s*nite\s*kosto|inhaler|inhalers|asthma)(?:\b|(?=$)|(?=\s|[.,?!]))|(হাঁপানি|শ্বাসকষ্ট|ইনহেলার)', 
-     'asthma attack inhaler spacer breathing difficulty'),
-    (r'(?:\b|(?<=^)|(?<=\s))(pani\s*shunnota|pani\s*kom|shukay|dehydration|dehydrated)(?:\b|(?=$)|(?=\s|[.,?!]))|(ডিহাইড্রেশন|পানিশূন্যতা)', 
-     'dehydration fluid rehydration oral fluids'),
-    (r'(?:\b|(?<=^)|(?<=\s))(bomi|patla\s*paykhana|diarrhoea|vomiting)(?:\b|(?=$)|(?=\s|[.,?!]))|(বমি|ডায়রিয়া|পাতলা\s*পায়খানা)', 
-     'diarrhoea vomiting oral rehydration fluids'),
-    (r'(?:\b|(?<=^)|(?<=\s))(matha\s*betha|headache|painkiller|paracetamol)(?:\b|(?=$)|(?=\s|[.,?!]))|(মাথাব্যথা|প্যারাসিটামল)', 
-     'headache pain relief painkillers paracetamol'),
-    (r'(?:\b|(?<=^)|(?<=\s))(jor|fever|temperature)(?:\b|(?=$)|(?=\s|[.,?!]))|(বাচ্চার\s*জ্বর|জ্বর)', 
-     'fever high temperature children fluids paracetamol'),
-    (r'(?:\b|(?<=^)|(?<=\s))(allergy|anaphylaxis|shash\s*bondho)(?:\b|(?=$)|(?=\s|[.,?!]))|(অ্যালার্জি|অ্যানাফাইলাক্সিস)', 
-     'anaphylaxis severe allergic reaction adrenaline 999'),
-    (r'(?:\b|(?<=^)|(?<=\s))(emergency|999|hospital|duto)(?:\b|(?=$)|(?=\s|[.,?!]))|(জরুরি|হাসপাতাল)', 
+    (r'(?:\b|(?<=^)|(?<=\s))(pura|pure|puregese|puira|pora\s*(?:geche|gese|jayga)|gormpani|burn|burns|brn|scald|scalds|sclad|blister|foska)(?:\b|(?=$)|(?=\s|[.,?!]))|(পুড়ে|পুড়ছে|পোড়া|পোড়ে|ফোস্কা|ঝলসে)',
+     'burns and scalds cool running water first aid'),
+    (r'(?:\b|(?<=^)|(?<=\s))(na?ak\s*diye\s*rokt|nakdiye|na?ak\s*theke\s*rkt|nosebleed|nose\s*blead|nose\s*bleeding)(?:\b|(?=$)|(?=\s|[.,?!]))|(নাক\s*দিয়ে\s*রক্ত|নাক\s*থেকে\s*রক্ত|নাক\s*থেইকে\s*রক্ত|নাক\s*দিয়া\s*রক্ত)',
+     'nosebleed bleed from nose lean forward pinch soft part of nose for 10 to 15 minutes'),
+    (r'(?:\b|(?<=^)|(?<=\s))(kete|ketegese|haatkete|kata|katse|papercut|churi|bendage|bleeding|bleed|cut|cuts|graze|grazes|antiseptic)(?:\b|(?=$)|(?=\s|[.,?!]))|(কাটা|কেটে|কাট\s*লেগেছে|ব্যান্ডেজ|ক্ষত|জীবাণুনাশক)',
+     'cuts and grazes bleeding press wound apply clean dressing bandage'),
+    (r'(?:\b|(?<=^)|(?<=\s))(shash|shas|sas|shash\s*kosto|shash\s*nite\s*kosto|inhaler|in\s*haler|inhailer|inhalers|asthma|azma|hapani|hapanir|reliver|spacer)(?:\b|(?=$)|(?=\s|[.,?!]))|(হাঁপানি|হাপানি|অ্যাজমা|ইনহেলার|রিলিভার|শ্বাসকষ্ট)',
+     'asthma attack reliever inhaler spacer breathing symptoms emergency care'),
+    (r'(?:\b|(?<=^)|(?<=\s))(pani\s*shunnota|panishunnota|pani\s*kom|shukay|prosrab|dehydration|dehydraton|dehydrated)(?:\b|(?=$)|(?=\s|[.,?!]))|(ডিহাইড্রেশন|পানিশূন্যতা|পানিশুন্যতা|মুখ\s*শুকিয়ে|প্রসাব\s*কম|প্রস্রাব\s*কম)',
+     'dehydration symptoms thirsty dark strong smelling pee dry mouth lips drink fluids rehydration'),
+    (r'(?:\b|(?<=^)|(?<=\s))(bomi|patla\s*paykhana|patlapaykana|dayria|diarr?h?[eo]+a|vomit+ing|vomiting)(?:\b|(?=$)|(?=\s|[.,?!]))|(বমি|ডায়রিয়া|ডায়রিয়া|পাতলা\s*পায়খানা|ওরস্যালাইন)',
+     'diarrhoea and vomiting treat at home stay hydrated oral rehydration fluids'),
+    (r'(?:\b|(?<=^)|(?<=\s))(matha\s*betha|mathabetha|mathar\s*ek\s*pashe|hedache|head\s*ache|tenshon|migraine)(?:\b|(?=$)|(?=\s|[.,?!]))|(মাথাব্যথা|মাথা\s*ব্যথা|মাথা\s*ব্যাথা|মাইগ্রেন)',
+     'headaches most headaches go away on their own rest drink water paracetamol ibuprofen tension headache migraine'),
+    (r'(?:\b|(?<=^)|(?<=\s))(jor|jwor|fever|fevr|temperature|baccharjor|baccar|shishur)(?:\b|(?=$)|(?=\s|[.,?!]))|(বাচ্চার\s*জ্বর|শিশুর\s*জ্বর|জ্বর|থার্মোমিটার|কাঁপুনি)',
+     'high temperature fever in children check symptoms fluids children paracetamol'),
+    (r'(?:\b|(?<=^)|(?<=\s))(allergy|anaphylaxis|hachi|runny\s*nose|nak\s*diye\s*pani|shash\s*bondho)(?:\b|(?=$)|(?=\s|[.,?!]))|(অ্যালার্জি|এলার্জি|অ্যানাফিল্যাক্সিস|হাঁচি|হাচি|নাক\s*দিয়ে\s*পানি|নাক\s*দিয়া\s*পানি)',
+     'allergic rhinitis hay fever sneezing itchy blocked runny nose antihistamines'),
+    (r'(?:\b|(?<=^)|(?<=\s))(anaphylaxis|auto[\-\s]?injector|epipen)(?:\b|(?=$)|(?=\s|[.,?!]))|(সারা\s*গায়ে\s*(?:চুলকানি|ফোলা)|পোকা\s*কামড়ানোর\s*পর.*(?:ফোলা|চুলকানি)|শ্বাসনালী\s*ফুলে)',
+     'anaphylaxis severe allergic reaction swelling itching hives call 999 adrenaline auto-injector'),
+    (r'(?:\b|(?<=^)|(?<=\s))(buk\s*jole|dhekur|heartburn|acid\s*reflux)(?:\b|(?=$)|(?=\s|[.,?!]))|(বুক\s*জ্বলে|টক\s*ঢেকুর)',
+     'chest pain causes heartburn indigestion angina when to get medical help'),
+    (r'(?:\b|(?<=^)|(?<=\s))(emergency|999|hospital|duto)(?:\b|(?=$)|(?=\s|[.,?!]))|(জরুরি|হাসপাতাল)',
      'emergency call 999 go to A&E')
 ]
 
 def normalize_query_track_a(query: str) -> str:
     norm_terms = []
-    q_lower = query.lower()
+    # Match against negation-stripped text so "শ্বাসকষ্ট নাই" / "no breathing trouble" never injects asthma inhaler tokens
+    try:
+        from app.services.query_understanding_service import normalize_safety_text
+        q_match = normalize_safety_text(query).lower()
+    except Exception:
+        q_match = query.lower()
     for pattern, expansion in TRACK_A_MAPPINGS:
-        if re.search(pattern, q_lower, re.IGNORECASE):
+        if re.search(pattern, q_match, re.IGNORECASE):
             norm_terms.append(expansion)
     if norm_terms:
         unique_terms = []
@@ -67,33 +78,32 @@ def normalize_candidate_b(query: str) -> str:
     q = normalize_query_track_a(query)
     lower_q = q.lower()
     
-    # Compound Rules with Contextual Isolation
-    # 1. Nosebleed compound: 'nak' + bleeding (RULE_B1)
-    if re.search(r'\b(nak|nose)\b', lower_q) and re.search(r'\b(rokt|rokto|bleeding|porche|pora)\b', lower_q):
+    # 1. Nosebleed compound: 'nak'/'naak'/'নাক' + bleeding (RULE_B1, takes strict priority over cuts)
+    if re.search(r'(\b(nak|naak|nakdiye|nose)\b|নাক)', lower_q) and re.search(r'(\b(rokt|rokto|rkto|bleeding|blead|porche|porse|pora)\b|রক্ত)', lower_q):
         lower_q += " nosebleed epistaxis pinch soft part of nose lean forward bleed from nose"
-        
-    # 2. Cut / Wound compound: trauma ('kete'/'chole'/'ghotona') + bleeding (RULE_B2)
-    elif re.search(r'\b(kete|chole|keteche|injury|khoto|wound)\b', lower_q) and re.search(r'\b(rokt|rokto|bleeding|blood)\b', lower_q):
+
+    # 2. Cut / Wound compound: trauma ('kete'/'keteche'/'কাটা'/'কেটে') + bleeding (RULE_B2)
+    elif re.search(r'(\b(kete|ketegese|haatkete|chole|keteche|injury|khoto|wound|cut|papercut)\b|কেটে|কাটা|ক্ষত)', lower_q) and re.search(r'(\b(rokt|rokto|rkto|bleeding|blood)\b|রক্ত|কাটা)', lower_q):
         lower_q += " cuts and grazes cut wound bleeding pressure clean dressing bandage stop bleeding"
-        
+
     # 3. Heartburn compound: 'buk' + burning/pain (RULE_B3)
-    if re.search(r'\b(buk|chest)\b', lower_q) and re.search(r'\b(jala|pora|betha|burning|pain)\b', lower_q):
+    if re.search(r'(\b(buk|buke|bukey|chest)\b|বুক|বুকে)', lower_q) and re.search(r'(\b(jala|jole|pora|betha|byatha|burning|pain|reflux|dhekur)\b|জ্বলে|জ্বালা|ঢেকুর)', lower_q):
         lower_q += " heartburn acid reflux indigestion chest burning sensation antacids stomach acid"
-        
-    # 4. Thermal Burns compound: thermal agent ('agune'/'gorom pani'/'tel'/'chaye') + 'pora'/'pure' (RULE_B4)
-    elif re.search(r'\b(agune|gorom pani|tel|chayer pani|hot water|fire|steam)\b', lower_q) and re.search(r'\b(pora|pure|burn|scald)\b', lower_q):
+
+    # 4. Thermal Burns compound: thermal agent ('agune'/'gorom pani'/'tel'/'গরম') + burn (RULE_B4)
+    elif re.search(r'(\b(agune|gorom\s*pani|gormpani|tel|chayer\s*pani|hot\s*water|hotwater|fire|steam)\b|গরম\s*পানি|গরম\s*তেল|গরম\s*পাতিল|আগুন|চা)', lower_q) and re.search(r'(\b(pora|pure|puregese|puira|burn|brn|scald|sclad|foska)\b|পুড়ে|পুড়ছে|পোড়া|ঝলসে|ফোসকা)', lower_q):
         lower_q += " burns and scalds cool tap water 20 minutes remove jewellery cling film thermal burn"
-        
+
     # 5. Pediatric fever: 'baccha'/'shishu' + 'jor'/'fever' (RULE_B5)
-    if re.search(r'\b(baccha|bacchar|shishu|baby|child|children)\b', lower_q) and re.search(r'\b(jor|fever|tapmatra|temperature)\b', lower_q):
+    if re.search(r'(\b(baccha|bacchar|baccar|baccharjor|shishu|shishur|baby|child|children|7yo)\b|বাচ্চা|শিশু)', lower_q) and re.search(r'(\b(jor|jwor|fever|fevr|tapmatra|temperature)\b|জ্বর)', lower_q):
         lower_q += " high temperature fever in children paracetamol plenty of fluids signs of serious illness"
-        
-    # 6. Insect bites: 'pokar kamor' (RULE_B6)
-    if re.search(r'\b(poka|pokar|insect|wasp|bee)\b', lower_q) and re.search(r'\b(kamor|khel|sting|bite|fule)\b', lower_q):
+
+    # 6. Insect bites: 'pokar kamor' / 'মৌমাছি' (RULE_B6)
+    if re.search(r'(\b(poka|pokar|pokarkamor|moumachi|insect|wasp|bee)\b|পোকা|মৌমাছি|মশা)', lower_q) and re.search(r'(\b(kamor|kamr|khel|sting|stnig|bite|fule|fulse)\b|কামড়|কামর|হুল|ফুলে|চুলক)', lower_q):
         lower_q += " insect bites and stings redness swelling itching remove sting cold compress"
-        
-    # 7. Migraine: 'mathar ekpashe' + betha (RULE_B7)
-    if re.search(r'\b(matha|head)\b', lower_q) and re.search(r'\b(ekpashe|unilateral|one side|throbbing)\b', lower_q):
+
+    # 7. Migraine / Headache: 'mathar ekpashe' / 'দপদপ' (RULE_B7)
+    if re.search(r'(\b(matha|mathar|mathabetha|head)\b|মাথা)', lower_q) and re.search(r'(\b(ekpashe|ek\s*pashe|dopdop|unilateral|one\s*side|throbbing|migraine)\b|একপাশে|দপদপ|মাইগ্রেন)', lower_q):
         lower_q += " migraine severe throbbing headache dark quiet room nausea visual disturbance"
         
     return lower_q.strip()
@@ -476,8 +486,16 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
         candidate_cids = [self.chunks[idx]["chunk_id"] for idx in top_k_indices]
         candidate_dense_scores = [float(dense_scores[idx]) for idx in top_k_indices]
         
-        # Step 3: Cross-Encoder Reranking with score-identical length-bucketing to eliminate padding waste
-        pairs = [[query, self.chunks_by_id[cid]["text"]] for cid in candidate_cids]
+        # Step 3: Cross-Encoder Reranking with score-identical length-bucketing to eliminate padding waste.
+        # When Candidate B expanded domain terms for Banglish/Bangla queries, strip the parenthesized syntax so
+        # the CrossEncoder reads fluent English NHS intent alongside the user text instead of parenthesized tokens.
+        if norm_query != query.lower() and "(" in norm_query:
+            rerank_q = re.sub(r"[()]+", " ", norm_query).strip()
+        elif norm_query != query.lower():
+            rerank_q = norm_query
+        else:
+            rerank_q = query
+        pairs = [[rerank_q, self.chunks_by_id[cid]["text"]] for cid in candidate_cids]
         bucket_order = sorted(range(len(pairs)), key=lambda idx: len(pairs[idx][1]))
         bucketed_pairs = [pairs[idx] for idx in bucket_order]
         bucketed_scores = self.reranker.predict(bucketed_pairs, batch_size=5)
@@ -494,7 +512,7 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
             if cid.endswith("-HYB-000"):
                 score *= settings.OVERVIEW_DEBIAS_MULTIPLIER
                 
-            overlap = compute_token_overlap(query, self.chunks_by_id[cid]["text"])
+            overlap = compute_token_overlap(rerank_q, self.chunks_by_id[cid]["text"])
             token_overlaps.append(overlap)
             
             # Dual Anchor Blend: score + lambda * dense + alpha * lexical

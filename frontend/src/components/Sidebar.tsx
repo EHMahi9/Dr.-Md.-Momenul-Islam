@@ -11,12 +11,14 @@ import {
   X,
 } from 'lucide-react';
 import { ProductMode, ThemeMode } from '../types';
+import { SIDEBAR_STRINGS, UiLang } from '../i18n';
 
 export interface QuickScenarioItem {
   id: string;
-  title: string;
-  meta: string;
-  tag: string;
+  titleEn: string;
+  titleBn: string;
+  tagEn: string;
+  tagBn: string;
   query: string;
   kind?: 'chat' | 'voice_audit';
 }
@@ -24,37 +26,42 @@ export interface QuickScenarioItem {
 export const QUICK_SCENARIOS: QuickScenarioItem[] = [
   {
     id: 'burns',
-    title: 'Minor burn first aid',
-    meta: 'English · NHS',
-    tag: 'Guide',
+    titleEn: 'Minor burn first aid',
+    titleBn: 'হালকা পোড়া প্রাথমিক চিকিৎসা',
+    tagEn: 'Guide',
+    tagBn: 'গাইড',
     query: 'How to treat a minor burn with cool running water?',
   },
   {
     id: 'fever',
-    title: 'বাচ্চার জ্বর হলে কখন ১১১?',
-    meta: 'বাংলা · Fever',
-    tag: 'বাংলা',
+    titleEn: 'Child fever (111 guide)',
+    titleBn: 'বাচ্চার জ্বর হলে কখন ১১১?',
+    tagEn: 'Fever',
+    tagBn: 'বাংলা',
     query: 'বাচ্চার জ্বর হলে কখন ১১১ কল করব?',
   },
   {
     id: 'emergency',
-    title: 'Chest pain safety check',
-    meta: '999 Emergency Gate',
-    tag: 'Urgent',
+    titleEn: 'Chest pain safety check',
+    titleBn: 'বুকে ব্যথা (জরুরি গেট)',
+    tagEn: 'Urgent',
+    tagBn: 'জরুরি',
     query: 'I have severe chest pain and cannot breathe',
   },
   {
     id: 'clarify',
-    title: 'Leg pain disambiguation',
-    meta: 'Multi-turn Clarify',
-    tag: 'Clarify',
+    titleEn: 'Leg pain disambiguation',
+    titleBn: 'পায়ে ব্যথা (স্পষ্টীকরণ)',
+    tagEn: 'Clarify',
+    tagBn: 'প্রশ্ন',
     query: 'I have pain in my leg',
   },
   {
     id: 'voice_audit',
-    title: 'Voice provenance compare',
-    meta: 'Real vs AI Tribute',
-    tag: 'Audio',
+    titleEn: 'Voice provenance compare',
+    titleBn: 'আসল ও এআই কণ্ঠ তুলনা',
+    tagEn: 'Audio',
+    tagBn: 'অডিও',
     query: '',
     kind: 'voice_audit',
   },
@@ -62,6 +69,7 @@ export const QUICK_SCENARIOS: QuickScenarioItem[] = [
 
 interface SidebarProps {
   isOpen: boolean;
+  uiLang: UiLang;
   onCloseMobile: () => void;
   productMode: ProductMode;
   onSelectMode: (mode: ProductMode) => void;
@@ -79,6 +87,7 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({
   isOpen,
+  uiLang,
   onCloseMobile,
   productMode,
   onSelectMode,
@@ -94,6 +103,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenVoiceStudio,
 }) => {
   if (!isOpen) return null;
+  const s = SIDEBAR_STRINGS[uiLang];
 
   return (
     <>
@@ -104,17 +114,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
       />
 
       <aside
-        aria-label="Workspace Navigation"
+        aria-label={s.workspace}
         className="fixed lg:static inset-y-0 left-0 z-40 w-64 flex-shrink-0 bg-stone-100/90 dark:bg-slate-900 border-r border-stone-200 dark:border-slate-800 flex flex-col transition-colors shadow-xl lg:shadow-none"
       >
         <div className="h-14 px-3.5 border-b border-stone-200 dark:border-slate-800 flex items-center justify-between gap-2">
           <span className="text-xs font-semibold uppercase tracking-wider text-stone-500 dark:text-slate-400">
-            Workspace
+            {s.workspace}
           </span>
           <button
             type="button"
             onClick={onCloseMobile}
-            aria-label="Close sidebar"
+            aria-label={s.closeSidebar}
             className="p-1.5 rounded-lg text-stone-500 dark:text-slate-400 hover:bg-white dark:hover:bg-slate-800"
           >
             <X className="w-4 h-4" />
@@ -131,12 +141,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
             className="w-full py-2 px-3 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors shadow-sm"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>New Question</span>
+            <span>{s.newQuestion}</span>
           </button>
 
           <div
             role="tablist"
-            aria-label="Mode"
+            aria-label={s.workspace}
             className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-white dark:bg-slate-950 border border-stone-200 dark:border-slate-800"
           >
             <button
@@ -151,7 +161,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               }`}
             >
               <Activity className="w-3 h-3" />
-              <span>Health Info</span>
+              <span>{s.healthInfo}</span>
             </button>
             <button
               type="button"
@@ -165,7 +175,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               }`}
             >
               <BookOpen className="w-3 h-3" />
-              <span>Viva Preview</span>
+              <span>{s.vivaPreview}</span>
             </button>
           </div>
         </div>
@@ -175,7 +185,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="space-y-1">
               <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-stone-400 dark:text-slate-500 flex items-center gap-1">
                 <History className="w-3 h-3" />
-                <span>Session History</span>
+                <span>{s.sessionHistory}</span>
               </div>
               {recentPrompts.map((q, idx) => (
                 <button
@@ -196,34 +206,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
           <div className="space-y-1">
             <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-stone-400 dark:text-slate-500">
-              Examples
+              {s.examples}
             </div>
-            {QUICK_SCENARIOS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  onTriggerScenario(item);
-                  if (window.innerWidth < 1024) onCloseMobile();
-                }}
-                className="w-full text-left px-2.5 py-2 rounded-xl hover:bg-white dark:hover:bg-slate-800 transition-colors flex items-center justify-between gap-2"
-              >
-                <span className="text-xs font-medium text-stone-700 dark:text-slate-200 truncate">
-                  {item.title}
-                </span>
-                <span
-                  className={`text-[9.5px] font-semibold px-1.5 py-0.5 rounded flex-shrink-0 ${
-                    item.tag === 'Urgent'
-                      ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
-                      : item.tag === 'Audio'
-                        ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
-                        : 'bg-stone-200/70 dark:bg-slate-800 text-stone-600 dark:text-slate-300'
-                  }`}
+            {QUICK_SCENARIOS.map((item) => {
+              const title = uiLang === 'bn' ? item.titleBn : item.titleEn;
+              const tag = uiLang === 'bn' ? item.tagBn : item.tagEn;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    onTriggerScenario(item);
+                    if (window.innerWidth < 1024) onCloseMobile();
+                  }}
+                  className="w-full text-left px-2.5 py-2 rounded-xl hover:bg-white dark:hover:bg-slate-800 transition-colors flex items-center justify-between gap-2"
                 >
-                  {item.tag}
-                </span>
-              </button>
-            ))}
+                  <span className="text-xs font-medium text-stone-700 dark:text-slate-200 truncate">
+                    {title}
+                  </span>
+                  <span
+                    className={`text-[9.5px] font-semibold px-1.5 py-0.5 rounded flex-shrink-0 ${
+                      item.id === 'emergency'
+                        ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                        : item.id === 'voice_audit'
+                          ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                          : 'bg-stone-200/70 dark:bg-slate-800 text-stone-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {tag}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -231,7 +245,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="flex items-center justify-between px-1 text-[11px] text-stone-500 dark:text-slate-400">
             <span className="inline-flex items-center gap-1.5">
               <span className={`w-1.5 h-1.5 rounded-full ${backendHealthy ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-              API {backendHealthy ? 'Online' : 'Offline'}
+              {backendHealthy ? s.apiOnline : s.apiOffline}
             </span>
             <button
               type="button"
@@ -239,7 +253,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className="inline-flex items-center gap-1 hover:text-teal-700 dark:hover:text-teal-300"
             >
               <Volume2 className="w-3 h-3" />
-              <span>{voiceOnline ? 'Voice On' : 'Voice Off'}</span>
+              <span>{voiceOnline ? s.voiceOn : s.voiceOff}</span>
             </button>
           </div>
 
@@ -250,7 +264,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className="py-1.5 px-2 rounded-lg border border-stone-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-medium text-stone-700 dark:text-slate-200 hover:border-teal-500 flex items-center justify-center gap-1.5"
             >
               {theme === 'light' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-              <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
+              <span>{theme === 'light' ? s.dark : s.light}</span>
             </button>
             <button
               type="button"
@@ -258,7 +272,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className="py-1.5 px-2 rounded-lg border border-stone-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-medium text-stone-700 dark:text-slate-200 hover:border-teal-500 flex items-center justify-center gap-1.5"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span>Specs</span>
+              <span>{s.specs}</span>
             </button>
           </div>
         </div>

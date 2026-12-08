@@ -23,6 +23,7 @@ from app.schemas.api_models import (
 )
 from app.services.query_understanding_service import (
     detect_query_language,
+    normalize_safety_text,
     resolve_output_language,
     EMERGENCY_RED_FLAG_PATTERNS,
     UNSUPPORTED_CONDITION_PATTERNS
@@ -63,8 +64,8 @@ PRECIPITATING_EVENT_PATTERNS = [
     (r'\b(pore\s*jai\s*nai|no\s*(?:trauma\s+or\s+)?injury|kichu\s*hoy\s*nai|emnitei|spontaneous|without\s+(?:any\s+)?(?:injury|trauma|falling))\b|(আঘাত\s*পাইনি|আঘাত\s*ছাড়া|এমনিতেই)', "no_trauma_reported"),
     # Trauma / Sprain / Fall (Out-of-corpus in 14 NHS active conditions)
     (r'\b(pore\s*gechi|achhar|twisting|twist|moshkacche|moshke|sprain|injury|sports|fell|tripped|slip)\b|(আঘাত|মচকে|পড়ে\s*গেছি|পড়ে\s*গেছি)', "sprain/injury"),
-    # Cut / Wound / Laceration (DOC-NHS-006)
-    (r'\b(kete\s*geche|kete|churi|knife|glass|blade|bleeding|wound|cut|laceration)\b|(কেটে\s*গেছে|কেটে|রক্তপাত|রক্ত\s*পড়ছে|রক্ত\s*পড়ছে|ক্ষত)', "cut/wound"),
+    # Cut / Wound / Laceration (DOC-NHS-006) — exclude explicit nosebleed queries so nose bleeding is not tagged as a cut
+    (r'(?!.*(?:\b(?:nak|naak|nose)\b|নাক))(?:\b(kete\s*geche|kete|churi|knife|glass|blade|bleeding|wound|cut|laceration)\b|(কেটে\s*গেছে|কেটে|রক্তপাত|রক্ত\s*পড়ছে|রক্ত\s*পড়ছে|ক্ষত))', "cut/wound"),
     # Thermal burn / Scald (DOC-NHS-005)
     (r'\b(gorom\s*tel|gorom\s*pani|pure\s*geche|pure|hot\s*oil|hot\s*water|fire|steam|burn|scald)\b|(পুড়ে\s*গেছে|পুড়ে|গরম\s*তেল|গরম\s*পানি)', "thermal_burn"),
     # Insect bite / sting (DOC-NHS-011)
@@ -242,9 +243,11 @@ class ConversationStateService:
                 extracted["user_age_group"] = age
                 break
 
-        # 7. Red flags
-        for pattern, desc in EMERGENCY_RED_FLAG_PATTERNS:
-            if re.search(pattern, t_lower, re.IGNORECASE):
+        # 7. Red flags (evaluate on negation-stripped text; tolerate 2- or 3-tuple pattern entries)
+        safety_lower = normalize_safety_text(t_clean).lower()
+        for entry in EMERGENCY_RED_FLAG_PATTERNS:
+            pattern, desc = entry[0], entry[1]
+            if re.search(pattern, safety_lower, re.IGNORECASE):
                 extracted["red_flags"].append(desc)
 
         return extracted

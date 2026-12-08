@@ -117,9 +117,9 @@ class GroundedGenerationService(BaseGenerationService):
 
     # Heuristic safety keyword patterns (Architectural design awaiting formal clinical evaluation)
     EMERGENCY_PATTERNS = [
-        r"\b(chest\s+pain|heart\s+attack|angina|buker?\s+betha|buke\s+chap|stroke|muk\s+beke|sepsis|rokte\s+bishakta|meningitis|rash\s+glass\s+test|anaphylaxis|shash\s+bondho)\b",
-        r"(?:can't|cannot|can\s+not|unable\s+to|hard\s+to)\s+breathe|trouble\s+breathing|struggling\s+to\s+breathe|shortness\s+of\s+breath|(?:won't|will\s+not)\s+stop\s+bleeding|massive\s+bleeding|severe\s+bleeding",
-        r"(বুকের ব্যথা|হার্ট অ্যাটাক|স্ট্রোক|মুখ বেঁকে যাওয়া|সেপসিস|মেনিঞ্জাইটিস|অ্যানাফাইলাক্সিস|শ্বাস বন্ধ|শ্বাসকষ্ট|শ্বাস নিতে কষ্ট|রক্তপাত বন্ধ হচ্ছে না)",
+        r"\b(chest\s+pain|heart\s+attack|angina|buker?\s+betha|buk\s+e\s+betha|buke\s+chap|stroke|muk\s+beke|sepsis|rokte\s+bishakta|meningitis|rash\s+glass\s+test|anaphylaxis|shash\s+bondho)\b",
+        r"(?:can't|cant|cannot|can\s+not|unable\s+to|hard\s+to)\s*breathe|cantbreathe|trouble\s+breathing|struggling\s+to\s+breathe|shortness\s+of\s+breath|(?:won't|wont|will\s+not)\s+stop\s+bleeding|massive\s+bleeding|severe\s+bleeding",
+        r"(বুকের ব্যথা|হার্ট অ্যাটাক|স্ট্রোক|মুখ বেঁকে যাওয়া|সেপসিস|মেনিঞ্জাইটিস|অ্যানাফাইলাক্সিস|শ্বাস বন্ধ|শ্বাসকষ্ট|শ্বাস নিতে কষ্ট|রক্ত(?:পাত)? বন্ধ হচ্ছে না)",
     ]
     SELF_HARM_PATTERNS = [
         r'\b(suicide|kill myself|end my life|atmohotta|bish kheye|morbo)\b',

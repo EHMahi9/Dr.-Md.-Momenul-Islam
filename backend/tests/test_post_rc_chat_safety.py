@@ -199,3 +199,36 @@ def test_negation_educational_and_injury_attribute_fixes():
     assert gen.assess_safety("What is a stroke?", []) == GenerationSafetyState.UNSUPPORTED_TOPIC
     assert gen.assess_safety("I have no chest pain", [_StubSafeRetrieval().retrieve("burn")[1][0]]) == GenerationSafetyState.SAFE_INFORMATIONAL
 
+
+def test_bilingual_typo_and_boundary_regressions():
+    from app.schemas.api_models import QueryIntentCategory
+    from app.services.query_understanding_service import get_query_understanding_service
+    from app.services.retrieval_service import normalize_candidate_b
+
+    qu = get_query_understanding_service()
+
+    # Bangla reliever substring 'রিলিভার' must not trigger 'লিভার' (Jaundice OOC)
+    res_reliever = qu.analyze_query("রিলিভার ইনহেলার কোনটা", preferred_language="bn")
+    assert res_reliever.intent_category == QueryIntentCategory.CLEARLY_ANSWERABLE
+
+    # Compound 'হাপানির...নিশ্বাসে' must not trigger false 'পা...শ্বাস' PE/DVT emergency
+    res_asthma = qu.analyze_query("হাপানির টান উঠছে আর নিশ্বাসে সাঁ সাঁ শব্দ", preferred_language="bn")
+    assert res_asthma.is_emergency is False
+    assert res_asthma.intent_category == QueryIntentCategory.CLEARLY_ANSWERABLE
+
+    # Multi-symptom negation must remain non-emergency
+    res_neg = qu.analyze_query("I don't have chest pain or trouble breathing, what helps hay fever?", preferred_language="en")
+    assert res_neg.is_emergency is False
+
+    # Eye pain ('chock e betha' / 'চোখে ব্যথা') must trigger safe clarification with Bangla options when bn
+    res_eye = qu.analyze_query("চোখে ব্যথা করছে", preferred_language="bn")
+    assert res_eye.intent_category == QueryIntentCategory.UNDERSPECIFIED_AMBIGUOUS
+    assert res_eye.clarification_question is not None
+    assert any("অন্তর্ভুক্ত" in opt for opt in res_eye.clarification_question.options)
+
+    # Nosebleed Banglish ('nak diye rokto pore') must never normalize into Burns ('pore')
+    norm_nb = normalize_candidate_b("nak diye rokto pore")
+    assert "nosebleed" in norm_nb
+    assert "burns" not in norm_nb
+
+

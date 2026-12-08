@@ -13,6 +13,7 @@ import { ChatInput } from './components/ChatInput';
 import { ChatMessageItem } from './components/ChatMessageItem';
 import { VoiceStudioModal } from './components/VoiceStudioModal';
 import { SystemSpecsModal } from './components/SystemSpecsModal';
+import { APP_STRINGS, UiLang } from './i18n';
 import { fetchHealth, sendChatMessage } from './services/api';
 import { VoiceHealth, clearVoiceCache, fetchVoiceHealth, stopAllVoiceAudio } from './services/voiceClient';
 import {
@@ -30,7 +31,7 @@ interface UiErrorState {
   failedQuery?: { text: string; lang: 'auto' | 'bn' | 'en' };
 }
 
-const LANDING_EXAMPLES = [
+const LANDING_EXAMPLES_EN = [
   {
     label: 'Minor burn first aid',
     query: 'How to treat a minor burn with cool running water?',
@@ -42,6 +43,21 @@ const LANDING_EXAMPLES = [
   {
     label: 'Chest pain safety check',
     query: 'I have severe chest pain and cannot breathe',
+  },
+];
+
+const LANDING_EXAMPLES_BN = [
+  {
+    label: 'সামান্য পোড়ার প্রাথমিক চিকিৎসা',
+    query: 'সামান্য পুড়ে গেলে ঠান্ডা পানির প্রাথমিক চিকিৎসা কী?',
+  },
+  {
+    label: 'বাচ্চার জ্বর (১১১ গাইড)',
+    query: 'বাচ্চার জ্বর হলে কখন ১১১ কল করব?',
+  },
+  {
+    label: 'বুকে ব্যথা জরুরি যাচাই',
+    query: 'আমার বুকে প্রচণ্ড ব্যথা ও শ্বাস নিতে কষ্ট হচ্ছে',
   },
 ];
 
@@ -66,6 +82,14 @@ export const App: React.FC = () => {
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(true);
   const [voiceModalOpen, setVoiceModalOpen] = useState<boolean>(false);
   const [specsModalOpen, setSpecsModalOpen] = useState<boolean>(false);
+
+  const uiLang: UiLang = responseLang === 'bn' ? 'bn' : 'en';
+  const appStr = APP_STRINGS[uiLang];
+  const landingExamples = uiLang === 'bn' ? LANDING_EXAMPLES_BN : LANDING_EXAMPLES_EN;
+
+  useEffect(() => {
+    document.documentElement.lang = uiLang;
+  }, [uiLang]);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -237,10 +261,8 @@ export const App: React.FC = () => {
         preferredLang === 'bn' || preferredLang === 'en' ? preferredLang : 'auto';
       const msgText = err instanceof Error ? err.message : '';
       setError({
-        title: 'Request Notice',
-        detail:
-          msgText ||
-          'Unable to reach the clinical retrieval service right now. Please try again.',
+        title: appStr.requestNotice,
+        detail: msgText || appStr.requestErrorFallback,
         retryKind: 'chat',
         failedQuery: { text, lang: typedLang },
       });
@@ -260,16 +282,14 @@ export const App: React.FC = () => {
       {
         id: `user-audit-${Date.now()}`,
         sender: 'user',
-        text: 'Compare Original Recording vs. AI Voice Tribute',
+        text: appStr.voiceAuditPrompt,
         timestamp: now,
       },
       {
         id: `assistant-audit-${Date.now() + 1}`,
         sender: 'assistant',
         isVoiceAuditDemo: true,
-        text:
-          '1) Authentic Original Recording: Verified historical clip (X-Voice-Provenance).\n' +
-          '2) IndicF5 AI Synthetic Tribute: Zero-shot cloned speech carrying mandatory attribution disclosure (X-AI-Synthetic-Attribution).',
+        text: appStr.voiceAuditSummary,
         timestamp: now,
       },
     ]);
@@ -303,6 +323,7 @@ export const App: React.FC = () => {
     <div className="flex h-[100dvh] overflow-hidden bg-stone-50 dark:bg-slate-950 text-stone-900 dark:text-slate-100 font-sans transition-colors">
       <Sidebar
         isOpen={sidebarOpen}
+        uiLang={uiLang}
         onCloseMobile={() => setSidebarOpen(false)}
         productMode={productMode}
         onSelectMode={(mode) => setProductMode(mode)}
@@ -327,6 +348,9 @@ export const App: React.FC = () => {
           productMode={productMode}
           voiceOnline={Boolean(voiceHealth)}
           hasMessages={messages.length > 0}
+          uiLang={uiLang}
+          responseLang={responseLang}
+          onResponseLangChange={setResponseLang}
           onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
           onNewQuestion={handleResetConversation}
           onOpenSpecs={() => setSpecsModalOpen(true)}
@@ -350,7 +374,7 @@ export const App: React.FC = () => {
                   className="inline-flex items-center gap-1 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 px-2.5 py-1 rounded-lg font-semibold flex-shrink-0 cursor-pointer"
                 >
                   <RefreshCw className="w-3 h-3" />
-                  <span>Retry</span>
+                  <span>{appStr.retry}</span>
                 </button>
               </div>
             )}
@@ -360,31 +384,29 @@ export const App: React.FC = () => {
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
                     <BookOpen className="w-3.5 h-3.5" />
-                    Surgical Viva Preview
+                    {appStr.vivaBadge}
                   </span>
                   <span className="text-[11px] font-mono text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 px-2 py-0.5 rounded border border-amber-200 dark:border-amber-800">
-                    Grading Paused ($0 Evidence Mode)
+                    {appStr.vivaPaused}
                   </span>
                 </div>
                 <h2 className="text-lg font-bold text-stone-900 dark:text-slate-100">
-                  Learn Medicine — Source Provenance Split
+                  {appStr.vivaTitle}
                 </h2>
                 <p className="text-xs sm:text-sm text-stone-600 dark:text-slate-300 leading-relaxed">
-                  In LLM-enabled mode, interactive Surgical Viva keeps{' '}
-                  <strong>Dr. Md. Momenul Islam&apos;s ward notes</strong> clearly separated from
-                  textbook differentials (Bailey &amp; Love). Live viva scoring is paused on this $0/mo server.
+                  {appStr.vivaDesc}
                 </p>
                 <div className="grid sm:grid-cols-2 gap-3 text-xs">
                   <div className="p-3 rounded-xl bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 space-y-1">
-                    <strong className="text-indigo-700 dark:text-indigo-300">Bedside Ward Notes</strong>
+                    <strong className="text-indigo-700 dark:text-indigo-300">{appStr.vivaNotesTitle}</strong>
                     <p className="text-stone-600 dark:text-slate-400">
-                      Inspection-before-palpation discipline, localized guarding &amp; red-flag signs.
+                      {appStr.vivaNotesDesc}
                     </p>
                   </div>
                   <div className="p-3 rounded-xl bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 space-y-1">
-                    <strong className="text-indigo-700 dark:text-indigo-300">Reference Textbooks</strong>
+                    <strong className="text-indigo-700 dark:text-indigo-300">{appStr.vivaTextTitle}</strong>
                     <p className="text-stone-600 dark:text-slate-400">
-                      Bailey &amp; Love differentials tagged separately from original clinical notes.
+                      {appStr.vivaTextDesc}
                     </p>
                   </div>
                 </div>
@@ -394,27 +416,27 @@ export const App: React.FC = () => {
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold transition-colors"
                 >
                   <Activity className="w-3.5 h-3.5" />
-                  <span>Return to Health Information</span>
+                  <span>{appStr.vivaBackBtn}</span>
                 </button>
               </div>
             ) : messages.length === 0 ? (
               <div className="my-auto py-8 text-center space-y-6">
                 <div className="inline-flex items-center gap-1.5 bg-teal-50 dark:bg-teal-950/50 border border-teal-200/80 dark:border-teal-800 text-teal-800 dark:text-teal-300 px-3 py-1 rounded-full text-xs font-medium">
                   <ShieldCheck className="w-3.5 h-3.5" />
-                  <span>Verified NHS First-Aid · English &amp; বাংলা</span>
+                  <span>{appStr.landingBadge}</span>
                 </div>
 
                 <div className="space-y-2.5 max-w-xl mx-auto">
                   <h2 className="text-2xl sm:text-3xl font-bold text-stone-900 dark:text-slate-100 tracking-tight">
-                    How can I help with first-aid guidance?
+                    {appStr.landingTitle}
                   </h2>
                   <p className="text-sm text-stone-600 dark:text-slate-400 leading-relaxed">
-                    Ask in English, বাংলা, or Banglish for cited NHS guidance and optional Father Voice playback.
+                    {appStr.landingSubtitle}
                   </p>
                 </div>
 
                 <div className="flex items-center justify-center gap-2 flex-wrap max-w-xl mx-auto pt-1">
-                  {LANDING_EXAMPLES.map((ex, i) => (
+                  {landingExamples.map((ex, i) => (
                     <button
                       key={i}
                       type="button"
@@ -434,6 +456,7 @@ export const App: React.FC = () => {
                   <ChatMessageItem
                     key={msg.id}
                     message={msg}
+                    preferredUiLang={uiLang}
                     isLatestAssistant={idx === lastAssistantIdx}
                     isLoading={isLoading}
                     voiceEnabled={voiceEnabled}
@@ -447,7 +470,7 @@ export const App: React.FC = () => {
                 {isLoading && (
                   <div className="flex gap-2.5 items-center text-stone-500 dark:text-slate-400 text-xs py-2 pl-10">
                     <Loader2 className="w-4 h-4 animate-spin text-teal-700 dark:text-teal-400" />
-                    <span>Checking verified NHS guidance...</span>
+                    <span>{appStr.loadingText}</span>
                   </div>
                 )}
 
@@ -460,6 +483,7 @@ export const App: React.FC = () => {
         <ChatInput
           onSendMessage={(text, lang) => handleSendMessage(text, lang)}
           isLoading={isLoading}
+          uiLang={uiLang}
           responseLang={responseLang}
           onResponseLangChange={setResponseLang}
           voiceEnabled={voiceEnabled}
@@ -472,6 +496,7 @@ export const App: React.FC = () => {
         onClose={() => setVoiceModalOpen(false)}
         voiceHealth={voiceHealth}
         voiceOnline={Boolean(voiceHealth)}
+        uiLang={uiLang}
         onVoiceTranscriptSubmit={(transcript) =>
           handleSendMessage(transcript, responseLang, true, { forceFreshContext: true })
         }
@@ -482,6 +507,7 @@ export const App: React.FC = () => {
         onClose={() => setSpecsModalOpen(false)}
         health={health}
         voiceHealth={voiceHealth}
+        uiLang={uiLang}
       />
     </div>
   );

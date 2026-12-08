@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, Pause, Play, RotateCcw, ShieldCheck, Volume2 } from 'lucide-react';
 import {
-  SYNTHETIC_TRIBUTE_LABEL,
   VoiceCadence,
   VoiceTier,
   clearActiveAudio,
@@ -11,12 +10,14 @@ import {
   registerActiveAudio,
   synthesizeVoiceUrl,
 } from '../services/voiceClient';
+import { UiLang, VOICE_STRINGS } from '../i18n';
 
 export interface AudioPlayButtonProps {
   text: string;
   cadence?: VoiceCadence;
   variant?: 'compact' | 'block';
   voiceOnline?: boolean;
+  uiLang?: UiLang;
   className?: string;
 }
 
@@ -32,6 +33,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
   cadence = 'calm_advisory',
   variant = 'block',
   voiceOnline = true,
+  uiLang = 'en',
   className = '',
 }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -212,6 +214,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
   const isLoading = state === 'loading';
   const isPlaying = state === 'playing';
   const cached = isVoiceCached(cleanText, cadence, tier);
+  const vs = VOICE_STRINGS[uiLang];
 
   if (!hasText) return null;
 
@@ -222,8 +225,8 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
           type="button"
           onClick={handlePlayPause}
           disabled={!voiceOnline || isLoading}
-          aria-label={isPlaying ? 'Pause spoken response' : 'Play spoken response'}
-          title={SYNTHETIC_TRIBUTE_LABEL}
+          aria-label={isPlaying ? vs.pauseLabel : vs.playLabel}
+          title={vs.tributeBanner}
           className={`${ICON_BTN} w-8 h-8 bg-teal-50 dark:bg-teal-950/50 border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-200 hover:bg-teal-100 dark:hover:bg-teal-900/60`}
         >
           {isLoading ? (
@@ -234,7 +237,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
             <Volume2 className="w-3.5 h-3.5" />
           )}
         </button>
-        <span className="text-[10px] text-stone-400 dark:text-slate-500 italic">AI voice tribute</span>
+        <span className="text-[10px] text-stone-400 dark:text-slate-500 italic">{vs.tributeBanner}</span>
       </div>
     );
   }
@@ -252,7 +255,7 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
           type="button"
           onClick={handlePlayPause}
           disabled={!voiceOnline || isLoading}
-          aria-label={isPlaying ? 'Pause spoken response' : 'Play spoken response'}
+          aria-label={isPlaying ? vs.pauseLabel : vs.playLabel}
           className={`${ICON_BTN} w-9 h-9 bg-white dark:bg-slate-900 border-teal-300 dark:border-teal-700 text-teal-800 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-950 shadow-sm flex-shrink-0`}
         >
           {isLoading ? (
@@ -270,20 +273,20 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
               <Volume2 className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400 flex-shrink-0" />
               <span>
                 {!voiceOnline
-                  ? 'Voice Sidecar Offline (Text Mode Active)'
+                  ? vs.offlineText
                   : isLoading
-                    ? `Synthesizing Father voice (${elapsedSec}s)…`
+                    ? vs.synthProgress(elapsedSec)
                     : isPlaying
-                      ? 'Speaking (AI Voice Tribute)…'
+                      ? vs.speaking
                       : state === 'paused'
-                        ? 'Paused'
-                        : 'Listen in Father Voice Tribute'}
+                        ? vs.paused
+                        : vs.listenTitle}
               </span>
             </span>
             <span className="text-[10px] font-mono text-stone-500 dark:text-slate-400 flex-shrink-0">
-              {truncated ? 'concise excerpt · ' : ''}
+              {truncated ? `${vs.excerptTag} · ` : ''}
               {engineLabel ? `${engineLabel} · ` : ''}
-              {duration > 0 ? `${duration.toFixed(1)}s` : cached ? 'cached' : '24 kHz'}
+              {duration > 0 ? `${duration.toFixed(1)}s` : cached ? vs.cachedTag : '24 kHz'}
             </span>
           </div>
 
@@ -335,8 +338,8 @@ export const AudioPlayButton: React.FC<AudioPlayButtonProps> = ({
         <div className="flex items-center gap-1.5">
           <ShieldCheck className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400 flex-shrink-0" />
           <p className="text-[10px] leading-snug text-teal-900/80 dark:text-slate-300">
-            {SYNTHETIC_TRIBUTE_LABEL}
-            <span className="text-teal-800/60 dark:text-slate-400"> · AI-generated, not a real person</span>
+            {vs.tributeBanner}
+            <span className="text-teal-800/60 dark:text-slate-400"> · {vs.aiNotice}</span>
           </p>
         </div>
         <div className="flex items-center gap-1 text-[10px]">
