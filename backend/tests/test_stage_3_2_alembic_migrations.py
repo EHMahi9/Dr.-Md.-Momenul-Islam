@@ -661,8 +661,9 @@ async def test_exact_schema_parity_rejects_unexpected_columns_defaults_constrain
                 async with eng.begin() as conn:
                     await conn.execute(
                         text(
-                            "DROP TABLE IF EXISTS nonce_ledger, idempotency_records, emergency_audits, "
-                            "evaluations, candidate_turns, candidate_sessions, candidates CASCADE"
+                            "DROP TABLE IF EXISTS revoked_tokens, admin_audit_logs, study_usage_ledger, "
+                            "study_entitlements, accounts, nonce_ledger, idempotency_records, "
+                            "emergency_audits, evaluations, candidate_turns, candidate_sessions, candidates CASCADE"
                         )
                     )
 
@@ -873,19 +874,30 @@ async def test_populated_0001_to_0002_upgrade_and_legacy_0001_brownfield_adoptio
                         cnt = (await conn.execute(text(f"SELECT COUNT(*) FROM {tbl}"))).scalar_one()
                         assert cnt == 1, f"Row lost in {tbl} during 0001 -> 0002 upgrade"
 
-                # Reset DB to unversioned legacy 0001 schema (without the 3 0002 retention indexes)
+                # Reset DB to unversioned legacy 0001 schema (without the 3 0002 retention indexes or Phase 1 0003 tables)
                 async with eng.begin() as conn:
                     await conn.execute(
                         text(
-                            "DROP TABLE IF EXISTS alembic_version, nonce_ledger, idempotency_records, "
-                            "emergency_audits, evaluations, candidate_turns, candidate_sessions, candidates CASCADE"
+                            "DROP TABLE IF EXISTS alembic_version, revoked_tokens, admin_audit_logs, "
+                            "study_usage_ledger, study_entitlements, accounts, nonce_ledger, "
+                            "idempotency_records, emergency_audits, evaluations, candidate_turns, "
+                            "candidate_sessions, candidates CASCADE"
                         )
                     )
-                    await conn.run_sync(Base.metadata.create_all)
-                    await conn.run_sync(ensure_schema_upgrades)
-                    await conn.execute(text("DROP INDEX ix_candidate_sessions_expires_at"))
-                    await conn.execute(text("DROP INDEX ix_candidate_sessions_created_at"))
-                    await conn.execute(text("DROP INDEX ix_idempotency_records_lease_expires_at"))
+
+            up_legacy_seed = subprocess.run(
+                [sys.executable, "-m", "alembic", "-c", "alembic.ini", "upgrade", "0001_initial_viva_schema"],
+                cwd=str(BACKEND_DIR),
+                env=env_prod,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert up_legacy_seed.returncode == 0, f"stdout={up_legacy_seed.stdout}\nstderr={up_legacy_seed.stderr}"
+
+            async with _open_tls_pg_engine(tls_url, pki["ca_crt"]) as (eng, _):
+                async with eng.begin() as conn:
+                    await conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
 
             # Default stamp-brownfield must refuse stamping 0002 head when 0002 indexes are absent
             refuse_head = subprocess.run(

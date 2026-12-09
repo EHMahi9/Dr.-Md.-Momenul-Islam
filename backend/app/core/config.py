@@ -10,6 +10,8 @@ import ssl
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple, Union
 from urllib.parse import urlsplit
 from pydantic import BaseModel
+from starlette.requests import Request
+from starlette.types import Scope
 
 
 MIN_TRUSTED_PROXY_IPV4_PREFIXLEN = 8
@@ -117,6 +119,86 @@ def parse_trusted_proxy_networks(
             raise ValueError(f"Trusted proxy entry must be a string, got {type(item).__name__}")
         networks.append(_canonicalize_proxy_network(item))
     return tuple(dict.fromkeys(networks))
+
+
+def _coerce_trusted_networks(
+    trusted_proxies: Any,
+) -> Tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...]:
+    if isinstance(trusted_proxies, str):
+        return parse_trusted_proxy_networks(trusted_proxies)
+    if not trusted_proxies:
+        return ()
+    if isinstance(trusted_proxies, tuple) and all(
+        isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network)) for item in trusted_proxies
+    ):
+        return trusted_proxies
+    nets: List[Union[ipaddress.IPv4Network, ipaddress.IPv6Network]] = []
+    for item in trusted_proxies:
+        if isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+            nets.append(item)
+        else:
+            nets.extend(parse_trusted_proxy_networks(str(item)))
+    return tuple(dict.fromkeys(nets))
+
+
+def _ip_in_trusted_networks(
+    ip_obj: Union[ipaddress.IPv4Address, ipaddress.IPv6Address],
+    trusted_networks: Tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...],
+) -> bool:
+    for net in trusted_networks:
+        if isinstance(ip_obj, ipaddress.IPv4Address) and isinstance(net, ipaddress.IPv4Network):
+            if ip_obj in net:
+                return True
+        elif isinstance(ip_obj, ipaddress.IPv6Address) and isinstance(net, ipaddress.IPv6Network):
+            if ip_obj in net:
+                return True
+    return False
+
+
+def resolve_client_identity_ip_from_scope(scope: Scope, trusted_proxies: Any) -> str:
+    client = scope.get("client")
+    raw_peer = client[0] if isinstance(client, (tuple, list)) and client and isinstance(client[0], str) else "unknown"
+    try:
+        peer_obj = canonicalize_ip_address(raw_peer)
+        peer_ip = peer_obj.compressed
+    except ValueError:
+        return raw_peer
+
+    trusted_nets = _coerce_trusted_networks(trusted_proxies)
+    if not trusted_nets or not _ip_in_trusted_networks(peer_obj, trusted_nets):
+        return peer_ip
+
+    xff_vals: List[str] = []
+    for k, v in scope.get("headers") or ():
+        if k.lower() == b"x-forwarded-for":
+            try:
+                xff_vals.append(v.decode("ascii", errors="strict"))
+            except UnicodeDecodeError:
+                return peer_ip
+    if not xff_vals:
+        return peer_ip
+
+    raw_hops = [h.strip() for part in xff_vals for h in part.split(",")]
+    if not raw_hops or any(not h for h in raw_hops):
+        return peer_ip
+
+    for hop in reversed(raw_hops):
+        try:
+            hop_obj = canonicalize_ip_address(hop)
+        except ValueError:
+            return peer_ip
+        if not _ip_in_trusted_networks(hop_obj, trusted_nets):
+            return hop_obj.compressed
+    return peer_ip
+
+
+def resolve_client_ip_from_request(request: Optional[Request], trusted_proxies: Any = None) -> Optional[str]:
+    """Resolve the client identity for a request using configured trusted proxies by default."""
+    if request is None or request.client is None:
+        return None
+    if trusted_proxies is None:
+        trusted_proxies = parse_trusted_proxy_networks()
+    return resolve_client_identity_ip_from_scope(request.scope, trusted_proxies)
 
 
 def _validate_production_cors_origin(raw_origin: str) -> str:

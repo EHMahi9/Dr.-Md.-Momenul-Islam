@@ -17,6 +17,7 @@ from typing import Dict, Any, Optional, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Response, Header
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import (
+    resolve_client_ip_from_request,
     resolve_effective_generation_config,
     settings,
     validate_b1_transaction_generation_policy,
@@ -516,7 +517,7 @@ async def retrieve_evidence(
             detail="Query text exceeds maximum limit of 1000 characters."
         )
         
-    client_ip = request.client.host if request is not None and request.client else None
+    client_ip = resolve_client_ip_from_request(request)
     try:
         norm_query, evidence = await run_bounded_retrieval(
             retrieval_service, clean_query, top_k=req.top_k or 5, client_ip=client_ip
@@ -818,7 +819,7 @@ async def chat_endpoint(
         
         metadata = None
 
-        client_ip = request.client.host if request.client else None
+        client_ip = resolve_client_ip_from_request(request)
 
         # Check if this is a follow-up clarification turn (turn_count > 1)
         if context_state.turn_count > 1 and req.context_state is not None:
@@ -1771,6 +1772,39 @@ async def resume_viva_session_endpoint(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except BaseException as exc:
         await _handle_viva_db_exception(db, exc, route_name="POST /api/v1/sessions/{session_id}/resume")
+        await db.rollback()
+        raise
+
+
+@router.delete("/sessions/{session_id}", tags=["Surgical Viva Session"])
+async def delete_viva_session_endpoint(
+    session_id: str,
+    candidate: Candidate = Depends(get_authenticated_candidate),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Deletes a candidate-owned viva session and its turns/evaluations immediately (PR-05).
+    """
+    from app.services.session_service import UnauthorizedSessionError, delete_session_atomic
+
+    authenticated_candidate_id = str(candidate.id)
+    try:
+        deleted = await delete_session_atomic(
+            db,
+            session_id,
+            candidate_id=authenticated_candidate_id,
+            commit=True,
+        )
+        if not deleted:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+        return {"status": "deleted", "session_id": session_id}
+    except UnauthorizedSessionError as e:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except HTTPException:
+        raise
+    except BaseException as exc:
+        await _handle_viva_db_exception(db, exc, route_name="DELETE /api/v1/sessions/{session_id}")
         await db.rollback()
         raise
 

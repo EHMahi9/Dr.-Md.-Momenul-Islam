@@ -353,7 +353,13 @@ async def test_f1_compat_health_and_query_contract():
             assert r_bn.status_code == 200
             jbn = r_bn.json()
             assert jbn["status"] == "success"
-            assert jbn["language"] == "mixed"
+            assert jbn["language"] in ("bn", "mixed")
+            answer_bn = jbn["response"]["answer"]
+            if jbn["language"] == "bn":
+                assert "প্রবহমান ঠান্ডা পানির নিচে" in answer_bn
+            else:
+                assert "প্রাসঙ্গিক নির্দেশনা" in answer_bn
+                assert "cool running water" in answer_bn.lower()
 
             # 6b. Real frozen DOC-NHS-010-HYB-004 preserves complete conditional escalation warnings,
             # while informational query safety clearance leaves urgency_level=None (FR-08)

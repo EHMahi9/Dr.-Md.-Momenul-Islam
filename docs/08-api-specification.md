@@ -836,7 +836,7 @@ The initial API does **NOT** provide:
 | Maximum message length | §4.3 | TO BE DECIDED |
 | Language processing behavior | §4.2 | TO BE DECIDED (FR-03) |
 | Conversation persistence and endpoints | §12 | TO BE DECIDED (FR-11, PR-05) |
-| Authentication mechanism | §13 | TO BE DECIDED |
+| Authentication mechanism | §13 | Learner/Admin/Developer JWT auth + `revoked_tokens` defined in [phase_1_accounts_rbac_and_study_mode.md](decisions/phase_1_accounts_rbac_and_study_mode.md); Health Info remains anonymous |
 | Rate limiting thresholds | §14 | TO BE DECIDED |
 | CORS allowed origins | §15 | TO BE DECIDED |
 | Warning sign severity field values | §5.2 | TO BE DECIDED |
@@ -844,3 +844,4 @@ The initial API does **NOT** provide:
 | Safety response exact wording | §6 | TO BE DECIDED |
 | Insufficient evidence fallback wording | §7 | TO BE DECIDED |
 | Emergency numbers / crisis resources | §6 | RESEARCH REQUIRED |
+| Study Mode & RBAC endpoints (`/auth/*`, `/study/*`, `/admin/*`, `/dev/*`, `DELETE /sessions/{id}`) | Amendment | Approved & documented in [phase_1_accounts_rbac_and_study_mode.md](decisions/phase_1_accounts_rbac_and_study_mode.md) |

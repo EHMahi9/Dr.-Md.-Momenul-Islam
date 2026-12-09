@@ -667,7 +667,7 @@ The initial data model does **NOT** include:
 | Vector database for embeddings | §3.2, §13 | TO BE DECIDED |
 | Embedding storage format | §3.2 | TO BE DECIDED |
 | Conversation storage requirement | §7.1 | TO BE DECIDED (FR-11) |
-| Data retention policy | §7.1 | Viva session/idempotency RC policy defined; generic conversation history and clinical-audit retention **TO BE DECIDED** (PR-05) |
-| Session / authentication model | §7.3 | TO BE DECIDED |
+| Data retention policy | §7.1 | Viva session/idempotency RC policy + explicit `DELETE /sessions/{id}` and Phase 1 account/entitlement/ledger schema (`0003_accounts_rbac_study`) documented in [phase_1_accounts_rbac_and_study_mode.md](decisions/phase_1_accounts_rbac_and_study_mode.md) |
+| Session / authentication model | §7.3 | Account/role JWT + `revoked_tokens` (`accounts`, `study_entitlements`, `study_usage_ledger`, `admin_audit_logs`) documented in [phase_1_accounts_rbac_and_study_mode.md](decisions/phase_1_accounts_rbac_and_study_mode.md) |
 | Evaluation persistence format | §8 | TO BE DECIDED |
 | Knowledge-base versioning strategy | §9 | TO BE DECIDED |

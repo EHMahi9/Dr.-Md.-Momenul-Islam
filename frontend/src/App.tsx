@@ -1,8 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Activity,
   AlertTriangle,
-  BookOpen,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -12,6 +10,7 @@ import { Sidebar, QuickScenarioItem } from './components/Sidebar';
 import { ChatInput } from './components/ChatInput';
 import { ChatMessageItem } from './components/ChatMessageItem';
 import { VoiceStudioModal } from './components/VoiceStudioModal';
+import { StudyWorkspace } from './components/StudyWorkspace';
 import { SystemSpecsModal } from './components/SystemSpecsModal';
 import { APP_STRINGS, UiLang } from './i18n';
 import { fetchHealth, sendChatMessage } from './services/api';
@@ -380,45 +379,7 @@ export const App: React.FC = () => {
             )}
 
             {productMode === 'viva' ? (
-              <div className="my-auto max-w-2xl mx-auto rounded-2xl bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-900 p-6 shadow-sm space-y-4">
-                <div className="flex items-center justify-between flex-wrap gap-2">
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
-                    <BookOpen className="w-3.5 h-3.5" />
-                    {appStr.vivaBadge}
-                  </span>
-                  <span className="text-[11px] font-mono text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 px-2 py-0.5 rounded border border-amber-200 dark:border-amber-800">
-                    {appStr.vivaPaused}
-                  </span>
-                </div>
-                <h2 className="text-lg font-bold text-stone-900 dark:text-slate-100">
-                  {appStr.vivaTitle}
-                </h2>
-                <p className="text-xs sm:text-sm text-stone-600 dark:text-slate-300 leading-relaxed">
-                  {appStr.vivaDesc}
-                </p>
-                <div className="grid sm:grid-cols-2 gap-3 text-xs">
-                  <div className="p-3 rounded-xl bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 space-y-1">
-                    <strong className="text-indigo-700 dark:text-indigo-300">{appStr.vivaNotesTitle}</strong>
-                    <p className="text-stone-600 dark:text-slate-400">
-                      {appStr.vivaNotesDesc}
-                    </p>
-                  </div>
-                  <div className="p-3 rounded-xl bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 space-y-1">
-                    <strong className="text-indigo-700 dark:text-indigo-300">{appStr.vivaTextTitle}</strong>
-                    <p className="text-stone-600 dark:text-slate-400">
-                      {appStr.vivaTextDesc}
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setProductMode('health')}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold transition-colors"
-                >
-                  <Activity className="w-3.5 h-3.5" />
-                  <span>{appStr.vivaBackBtn}</span>
-                </button>
-              </div>
+              <StudyWorkspace uiLang={uiLang} onSwitchToHealth={() => setProductMode('health')} />
             ) : messages.length === 0 ? (
               <div className="my-auto py-8 text-center space-y-6">
                 <div className="inline-flex items-center gap-1.5 bg-teal-50 dark:bg-teal-950/50 border border-teal-200/80 dark:border-teal-800 text-teal-800 dark:text-teal-300 px-3 py-1 rounded-full text-xs font-medium">

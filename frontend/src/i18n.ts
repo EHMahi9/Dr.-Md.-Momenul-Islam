@@ -425,3 +425,104 @@ export const ACTIVE_NHS_TOPICS_LOCALIZED: Array<{ en: string; bn: string }> = [
 ];
 
 export const ACTIVE_NHS_TOPICS: string[] = ACTIVE_NHS_TOPICS_LOCALIZED.map((t) => t.en);
+
+export const STUDY_STRINGS: Record<UiLang, {
+  badge: string;
+  healthAlwaysFreeBadge: string;
+  title: string;
+  subtitle: string;
+  backToHealth: string;
+  checkingSession: string;
+  tierBenefitsTitle: string;
+  benefit1: string;
+  benefit2: string;
+  benefit3: string;
+  signInTab: string;
+  registerTab: string;
+  emailPlaceholder: string;
+  passwordPlaceholder: string;
+  signInBtn: string;
+  registerBtn: string;
+  signOut: string;
+  freeRemainingBadge: (rem: number, lim: number) => string;
+  subscribedBadge: (plan: string) => string;
+  quotaReachedTitle: string;
+  quotaReachedBody: string;
+  studyPromptPlaceholder: string;
+  candidateAnswerPlaceholder: string;
+  askStudyBtn: string;
+  noCreditUsedNotice: string;
+  wardNotesTag: string;
+  textbookTag: string;
+  adminConsoleTitle: string;
+  adminPrivacyNote: string;
+  devConsoleTitle: string;
+  devPrivacyNote: string;
+}> = {
+  en: {
+    badge: 'Study Mode ($0 Extractive Beta)',
+    healthAlwaysFreeBadge: 'Health Info: Always Free',
+    title: 'Learn Medicine — Dr. Md. Momenul Islam Surgical Viva',
+    subtitle: 'First 5 substantive Study queries are free per verified account; Health Info remains 100% free and anonymous for everyone.',
+    backToHealth: 'Health Info Mode',
+    checkingSession: 'Checking Study account session...',
+    tierBenefitsTitle: 'Two User Tiers & Provenance',
+    benefit1: 'Health Info mode stays completely free and account-free for everyone.',
+    benefit2: 'Study Mode grants 5 free substantive turns across 7,962 Ward Notes & Bailey & Love chunks.',
+    benefit3: 'Bedside Ward Notes and Textbook sources are labeled separately; personal symptom prompts never deduct credits.',
+    signInTab: 'Sign In',
+    registerTab: 'Create Free Account (5 Turns)',
+    emailPlaceholder: 'Email address',
+    passwordPlaceholder: 'Password (min 8 chars)',
+    signInBtn: 'Sign In to Study Mode',
+    registerBtn: 'Start Free 5-Turn Study Trial',
+    signOut: 'Sign Out',
+    freeRemainingBadge: (rem, lim) => `${rem} / ${lim} Free Turns Left`,
+    subscribedBadge: (plan) => `${plan} Active`,
+    quotaReachedTitle: '5 Free Study Turns Completed — Subscription or Voucher Required',
+    quotaReachedBody: 'Your 5 free Study Mode turns have been used. Contact Admin for a Study Voucher or activate a subscription once billing launches. Free Health Info remains unlimited.',
+    studyPromptPlaceholder: 'Ask a surgical viva or anatomy question (e.g., borders of Hesselbach triangle, burn fluid resuscitation)...',
+    candidateAnswerPlaceholder: 'Optional: Enter your viva answer for rubric checking...',
+    askStudyBtn: 'Ask Study Assistant',
+    noCreditUsedNotice: 'Safety redirect — 0 Study credits used',
+    wardNotesTag: 'Dr. Momenul Ward Notes',
+    textbookTag: 'Bailey & Love Textbook',
+    adminConsoleTitle: 'Admin Entitlements & Voucher Console',
+    adminPrivacyNote: 'RBAC enforced: Admin manages plans and vouchers (all changes logged) with zero access to raw clinical transcripts.',
+    devConsoleTitle: 'Developer Diagnostics Console',
+    devPrivacyNote: 'RBAC enforced: Redacted infrastructure/schema counts only — zero user PII or billing records.',
+  },
+  bn: {
+    badge: 'স্টাডি মোড ($০ এভিডেন্স-অনলি)',
+    healthAlwaysFreeBadge: 'স্বাস্থ্য তথ্য: সবার জন্য বিনামূল্যে',
+    title: 'মেডিসিন লার্নিং — ডা. মো. মোমেনুল ইসলাম সার্জিক্যাল ভাইভা',
+    subtitle: 'ভেরিফায়েড অ্যাকাউন্টে প্রথম ৫টি স্টাডি প্রশ্ন বিনামূল্যে; সাধারণ স্বাস্থ্য তথ্য সবার জন্য আজীবন বিনামূল্যে ও অ্যাকাউন্ট ছাড়াই সচল।',
+    backToHealth: 'স্বাস্থ্য তথ্য মোডে ফিরুন',
+    checkingSession: 'স্টাডি অ্যাকাউন্ট যাচাই হচ্ছে...',
+    tierBenefitsTitle: 'ব্যবহারকারী স্তর ও স্বচ্ছ উৎস',
+    benefit1: 'সাধারণ স্বাস্থ্য তথ্য সবার জন্য অ্যাকাউন্ট ছাড়াই সম্পূর্ণ বিনামূল্যে।',
+    benefit2: 'স্টাডি মোডে প্রতিটি অ্যাকাউন্টে ৭,৯৬২টি ওয়ার্ড নোট ও Bailey & Love অনুচ্ছেদে প্রথম ৫টি প্রশ্ন বিনামূল্যে।',
+    benefit3: 'বেডসাইড ওয়ার্ড নোট ও টেক্সটবুক আলাদাভাবে দেখানো হয়; জরুরি স্বাস্থ্য প্রশ্নে কোনো ক্রেডিট কাটা হয় না।',
+    signInTab: 'সাইন ইন',
+    registerTab: 'ফ্রি অ্যাকাউন্ট (৫টি প্রশ্ন)',
+    emailPlaceholder: 'ইমেইল ঠিকানা',
+    passwordPlaceholder: 'পাসওয়ার্ড (কমপক্ষে ৮ অক্ষর)',
+    signInBtn: 'স্টাডি মোডে প্রবেশ করুন',
+    registerBtn: 'ফ্রি ৫টি স্টাডি ট্রায়াল শুরু করুন',
+    signOut: 'লগ আউট',
+    freeRemainingBadge: (rem, lim) => `বাকি ফ্রি প্রশ্ন: ${rem} / ${lim}`,
+    subscribedBadge: (plan) => `${plan} সক্রিয়`,
+    quotaReachedTitle: '৫টি ফ্রি স্টাডি প্রশ্ন শেষ — সাবস্ক্রিপশন বা ভাউচার প্রয়োজন',
+    quotaReachedBody: 'আপনার প্রথম ৫টি ফ্রি স্টাডি প্রশ্ন সম্পন্ন হয়েছে। ভাউচার বা সাবস্ক্রিপশন চালুর জন্য অ্যাডমিনের সাথে যোগাযোগ করুন। সাধারণ স্বাস্থ্য তথ্য মোড বিনামূল্যে ব্যবহার চালিয়ে যেতে পারবেন।',
+    studyPromptPlaceholder: 'সার্জারি ভাইভা বা অ্যানাটমি বিষয়ক প্রশ্ন লিখুন (যেমন: borders of inguinal canal, acute burn management)...',
+    candidateAnswerPlaceholder: 'ঐচ্ছিক: মূল্যায়নের জন্য আপনার নিজের উত্তর লিখুন...',
+    askStudyBtn: 'স্টাডি প্রশ্ন করুন',
+    noCreditUsedNotice: 'নিরাপত্তা রিডাইরেক্ট — ক্রেডিট কাটা হয়নি',
+    wardNotesTag: 'ডা. মোমেনুল ওয়ার্ড নোট',
+    textbookTag: 'Bailey & Love টেক্সটবুক',
+    adminConsoleTitle: 'অ্যাডমিন এনটাইটেলমেন্ট ও ভাউচার কনসোল',
+    adminPrivacyNote: 'RBAC সুরক্ষা: অ্যাডমিন কেবল প্ল্যান ও ভাউচার নিয়ন্ত্রণ করেন (প্রতিটি পরিবর্তন অডিট-লগড), কোনো রোগীর প্রশ্ন দেখতে পারেন না।',
+    devConsoleTitle: 'ডেভেলপার ডায়াগনস্টিকস কনসোল',
+    devPrivacyNote: 'RBAC সুরক্ষা: কেবল সিস্টেম ও স্কিমা পরিসংখ্যান দৃশ্যমান; কোনো ব্যবহারকারীর ব্যক্তিগত তথ্য নয়।',
+  },
+};

@@ -260,6 +260,65 @@ export interface CorpusLifecycleResponse {
 
 export type ThemeMode = 'light' | 'dark';
 export type ProductMode = 'health' | 'viva';
+export type UserRole = 'learner' | 'admin' | 'developer';
+
+export interface StudyQuotaStatus {
+  account_id: string;
+  email: string;
+  role: UserRole;
+  plan_code: string;
+  status: string;
+  free_turns_limit: number;
+  free_turns_used: number;
+  remaining_free_turns: number;
+  has_active_subscription: boolean;
+}
+
+export interface StudySourceCard {
+  rank: number;
+  chunk_id: string;
+  parent_source_id: string;
+  source_title: string;
+  source_bucket: 'ward_notes' | 'textbook';
+  text: string;
+  rerank_score: number;
+}
+
+export interface StudyTurnResponse {
+  status: string;
+  outcome_status: string;
+  answer: string;
+  disclaimer: string;
+  safety_redirected: boolean;
+  credit_deducted: boolean;
+  rubric_score?: number | null;
+  rubric_scores?: Record<string, number> | null;
+  sources: StudySourceCard[];
+  quota: StudyQuotaStatus;
+}
+
+export interface AdminAccountSummary {
+  account_id: string;
+  email: string;
+  role: UserRole;
+  status: string;
+  account_status?: string;
+  plan_code: string;
+  free_turns_limit: number;
+  free_turns_used: number;
+  remaining_free_turns: number;
+  has_active_subscription: boolean;
+}
+
+export interface DevDiagnostics {
+  schema_revision: string;
+  retrieval: {
+    loaded: boolean;
+    chunk_count: number;
+    source_count: number;
+  };
+  table_counts: Record<string, number>;
+}
 
 export interface Message {
   id: string;

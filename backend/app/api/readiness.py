@@ -6,6 +6,7 @@ from typing import Tuple, Dict, Any, Optional
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import validate_startup_secrets
 from app.core.config import (
     FROZEN_NHS_CORPUS_MANIFEST_SHA256,
     READINESS_DB_TIMEOUT_SEC,
@@ -166,8 +167,14 @@ async def check_readiness(
     # 5. Provider-aligned generation & viva_turns readiness
     generation_enabled, eff_provider = _resolve_generation_flags()
 
+    try:
+        validate_startup_secrets()
+    except RuntimeError:
+        logger.error("Readiness authentication secret validation failed")
+        return False, {"status": "not_ready", "checks": checks}
+
     if not generation_enabled:
-        checks["secrets"] = True  # No external LLM key required while disabled
+        checks["secrets"] = True
         if in_prod:
             # Evidence-only production mode (Petition #1F Blocker A): retrieval & safety evidence pipeline
             # is ready (HTTP 200), while viva /turns generation remains explicitly disabled (HTTP 503).

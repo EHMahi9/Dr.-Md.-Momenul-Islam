@@ -100,20 +100,20 @@ The active application corpus consists of **119 Hybrid-600 semantic chunks** der
 
 | Source ID | Condition / Clinical Topic | Chunk Count |
 | :--- | :--- | :--- |
-| `DOC-NHS-004` | Asthma (First aid and management) | 8 chunks |
-| `DOC-NHS-005` | Burns and scalds | 7 chunks |
-| `DOC-NHS-006` | Cuts and grazes | 9 chunks |
-| `DOC-NHS-007` | Dehydration | 6 chunks |
-| `DOC-NHS-008` | Diarrhoea and vomiting | 11 chunks |
-| `DOC-NHS-009` | Headaches (Tension, migraine, cluster) | 8 chunks |
-| `DOC-NHS-010` | High temperature (fever) in children | 10 chunks |
-| `DOC-NHS-011` | Anaphylaxis & insect bites/stings | 9 chunks |
-| `DOC-NHS-012` | Chest pain (Cardiac and non-cardiac) | 9 chunks |
-| `DOC-NHS-013` | Stroke (FAST recognition) | 7 chunks |
-| `DOC-NHS-014` | Sepsis (Red flag indicators) | 8 chunks |
+| `DOC-NHS-004` | Asthma (First aid and management) | 18 chunks |
+| `DOC-NHS-005` | Burns and scalds | 5 chunks |
+| `DOC-NHS-006` | Cuts and grazes | 7 chunks |
+| `DOC-NHS-007` | Dehydration | 8 chunks |
+| `DOC-NHS-008` | Diarrhoea and vomiting | 8 chunks |
+| `DOC-NHS-009` | Headaches | 5 chunks |
+| `DOC-NHS-010` | High temperature (fever) in children | 7 chunks |
+| `DOC-NHS-011` | Anaphylaxis | 10 chunks |
+| `DOC-NHS-012` | Chest pain | 4 chunks |
+| `DOC-NHS-013` | Symptoms of a stroke | 3 chunks |
+| `DOC-NHS-014` | Sepsis | 15 chunks |
 | `DOC-NHS-015` | Meningitis | 16 chunks |
 | `DOC-NHS-016` | Nosebleed | 6 chunks |
-| `DOC-NHS-017` | Allergic rhinitis | 5 chunks |
+| `DOC-NHS-017` | Allergic rhinitis | 7 chunks |
 | **Total** | **14 Conditions** | **119 Chunks** |
 
 ### Verified Retrieval Baseline:

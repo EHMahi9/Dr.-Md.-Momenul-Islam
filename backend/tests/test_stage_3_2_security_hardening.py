@@ -1,18 +1,22 @@
+import hashlib
 import logging
 import os
 import sys
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from starlette.requests import Request
 
 BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
+from app.api import readiness  # noqa: E402
 from app.api.endpoints import (  # noqa: E402
     chat_endpoint,
     retrieve_evidence,
@@ -20,6 +24,7 @@ from app.api.endpoints import (  # noqa: E402
     stop_retrieval_executor,
 )
 from app.services.retrieval_service import get_retrieval_service  # noqa: E402
+from app.core.auth import create_candidate_token, get_authenticated_candidate  # noqa: E402
 from app.core.config import (  # noqa: E402
     PROD_ALLOWED_CORS_HEADERS,
     PROD_ALLOWED_CORS_METHODS,
@@ -27,12 +32,14 @@ from app.core.config import (  # noqa: E402
     get_validated_cors_origins,
     is_hsts_enabled,
     parse_trusted_proxy_networks,
+    resolve_client_ip_from_request,
     resolve_security_config,
 )
 from app.main import (  # noqa: E402
     MAX_PAYLOAD_BYTES,
     SecurityHeadersMiddleware,
     SlidingWindowRateLimiter,
+    _extract_verified_candidate_sub,
     _resolve_client_identity_ip,
     create_app,
 )
@@ -453,6 +460,10 @@ async def test_endpoints_error_logs_omit_user_query_and_message_prefixes(caplog)
     q_sentinel = "PATIENT_SYMPTOM_QUERY_DO_NOT_LOG_123"
     m_sentinel = "PATIENT_CHAT_MESSAGE_DO_NOT_LOG_456"
 
+    test_app = FastAPI()
+    test_app.dependency_overrides[get_retrieval_service] = FailingRetrieval
+    request = Request({"type": "http", "app": test_app})
+
     caplog.clear()
     start_retrieval_executor()
     try:
@@ -468,19 +479,23 @@ async def test_endpoints_error_logs_omit_user_query_and_message_prefixes(caplog)
             with pytest.raises(Exception) as exc_c:
                 await chat_endpoint(
                     ChatRequest(message=m_sentinel),
-                    retrieval_service=FailingRetrieval(),
+                    request=request,
                     generation_service=None,
                     qu_service=StubQU(),
                     conv_service=None,
                 )
             assert getattr(exc_c.value, "status_code", None) == 500
     finally:
-        assert await stop_retrieval_executor() is True
+        try:
+            assert await stop_retrieval_executor() is True
+        finally:
+            start_retrieval_executor()
 
     # Verify exception class logged safely while complete rendered caplog.text (including tracebacks)
     # contains neither raw user inputs nor arbitrary exception message strings.
     full_logs = caplog.text
-    assert "RuntimeError" in full_logs
+    assert "Retrieval endpoint internal error (RuntimeError)" in full_logs
+    assert "Chat endpoint internal error (RuntimeError)" in full_logs
     assert "Traceback" not in full_logs
     for forbidden in (
         q_sentinel,
@@ -495,3 +510,69 @@ async def test_endpoints_error_logs_omit_user_query_and_message_prefixes(caplog)
         msg = rec.getMessage()
         assert q_sentinel[:20] not in msg
         assert m_sentinel[:20] not in msg
+
+
+def test_request_client_identity_uses_trusted_proxy_cidrs(monkeypatch):
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "127.0.0.1,10.0.0.0/8")
+    scope = {
+        "type": "http",
+        "client": ("127.0.0.1", 12345),
+        "headers": [(b"x-forwarded-for", b"192.0.2.99, 203.0.113.42, 10.0.0.1")],
+    }
+    assert resolve_client_ip_from_request(Request(scope)) == "203.0.113.42"
+    assert resolve_client_ip_from_request(Request(scope), trusted_proxies=()) == "127.0.0.1"
+    assert resolve_client_ip_from_request(None) is None
+
+
+@pytest.mark.asyncio
+async def test_double_space_bearer_authenticates_and_resolves_rate_limit_subject():
+    candidate = SimpleNamespace(id="test-candidate", status="ACTIVE")
+    token = create_candidate_token(candidate.id)
+    authorization = f"Bearer  {token}"
+    scope = {"headers": [(b"authorization", authorization.encode("ascii"))]}
+    db = AsyncMock()
+    db.execute.return_value.scalar_one_or_none = Mock(return_value=candidate)
+
+    assert _extract_verified_candidate_sub(scope) == candidate.id
+    assert await get_authenticated_candidate(authorization=authorization, db=db) is candidate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("environment", "secret", "expected_ready"),
+    [
+        ("production", None, False),
+        ("production", "too-short", False),
+        ("production", "test-auth-secret-for-readiness-only", True),
+        ("test", None, True),
+    ],
+)
+async def test_readiness_checks_auth_secret_with_generation_disabled(
+    monkeypatch, tmp_path, environment, secret, expected_ready
+):
+    monkeypatch.setenv("ENVIRONMENT", environment)
+    monkeypatch.setenv("GENERATION_ENABLED", "false")
+    monkeypatch.delenv("JWT_HMAC_SECRET", raising=False)
+    monkeypatch.delenv("VIVA_AUTH_SECRET", raising=False)
+    if secret is not None:
+        monkeypatch.setenv("VIVA_AUTH_SECRET", secret)
+
+    artifact = tmp_path / "fixture"
+    artifact.write_bytes(b"readiness fixture")
+    digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    monkeypatch.setattr(readiness, "FROZEN_MANIFEST_SHA256", digest.upper())
+    monkeypatch.setattr(readiness, "FROZEN_EMBEDDINGS_SHA256", digest.upper())
+    monkeypatch.setattr(readiness, "FROZEN_NHS_CORPUS_MANIFEST_SHA256", digest)
+    db = AsyncMock()
+    db.execute.return_value.scalar = Mock(return_value=1)
+
+    ready, payload = await readiness.check_readiness(
+        db, str(artifact), str(artifact),
+        nhs_manifest_path=str(artifact), active_manifest_sha256=digest,
+    )
+
+    assert ready is expected_ready
+    assert payload["checks"]["secrets"] is expected_ready
+    if environment == "production":
+        assert payload["checks"]["generation"] is False
+        assert payload["checks"]["viva_turns"] is False

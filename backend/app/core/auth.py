@@ -10,14 +10,16 @@ import base64
 import json
 import os
 import math
+import secrets
 from datetime import datetime, timezone
+from uuid import uuid4
 from typing import Optional, Dict, Any, Annotated
 from fastapi import HTTPException, status, Header, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 try:
-    from app.models.schema import Candidate
+    from app.models.schema import Account, Candidate, RevokedToken
     from app.core.database import (
         build_pg_timeout_http_exception,
         classify_pg_timeout_exception,
@@ -26,7 +28,7 @@ try:
     )
     from app.core.config import is_production_environment
 except ImportError:
-    from backend.app.models.schema import Candidate
+    from backend.app.models.schema import Account, Candidate, RevokedToken
     from backend.app.core.database import (
         build_pg_timeout_http_exception,
         classify_pg_timeout_exception,
@@ -110,6 +112,14 @@ def _resolve_and_validate_secret(secret: Optional[str] = None) -> bytes:
 def get_auth_secret() -> str:
     """Public accessor returning string representation of resolved secret."""
     return _resolve_and_validate_secret().decode("utf-8")
+
+def validate_startup_secrets() -> None:
+    """Fail if the configured authentication secret cannot be used."""
+    get_auth_secret()
+    for name in _PRIVILEGED_SECRET_NAMES.values():
+        if name in os.environ:
+            _validate_secret_str(os.environ[name], name)
+
 
 def b64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode("utf-8").rstrip("=")
@@ -309,7 +319,7 @@ async def get_authenticated_candidate(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authorization header is required"
         )
-    parts = authorization.strip().split(" ")
+    parts = authorization.strip().split(None, 1)
     if len(parts) != 2 or parts[0].lower() != "bearer":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -345,3 +355,130 @@ async def get_authenticated_candidate(
 # Canonical alias unifying candidate authentication dependency across B.4.11 and B.4.12
 get_current_active_candidate = get_authenticated_candidate
 
+
+
+_PRIVILEGED_SECRET_NAMES = {"admin": "ADMIN_JWT_SECRET", "developer": "DEV_JWT_SECRET"}
+_ROLES = ("learner", "admin", "developer")
+_PASSWORD_ITERATIONS = 210_000
+
+
+def get_role_secret(role: str) -> str:
+    if role == "learner":
+        return get_auth_secret()
+    name = _PRIVILEGED_SECRET_NAMES.get(role)
+    if name is None:
+        raise ValueError("Unknown account role")
+    if name in os.environ:
+        return _validate_secret_str(os.environ[name], name).decode("utf-8")
+    environment = os.environ.get("ENVIRONMENT", "").strip().lower()
+    if environment in {"development", "dev", "local", "test", "testing"} and not is_production_environment():
+        return f"{_DEV_FALLBACK_AUTH_SECRET}:{role}"
+    raise RuntimeError(f"FATAL: {name} must be configured for {role} authentication.")
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, _PASSWORD_ITERATIONS)
+    return f"pbkdf2_sha256${_PASSWORD_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    try:
+        algorithm, iterations, salt_hex, digest_hex = password_hash.split("$")
+        salt, expected = bytes.fromhex(salt_hex), bytes.fromhex(digest_hex)
+    except (AttributeError, ValueError):
+        return False
+    if algorithm != "pbkdf2_sha256" or iterations != str(_PASSWORD_ITERATIONS):
+        return False
+    if len(salt) != 16 or len(expected) != 32:
+        return False
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, _PASSWORD_ITERATIONS)
+    return hmac.compare_digest(digest, expected)
+
+
+def create_role_token(
+    account_id: str, candidate_id: Optional[str], role: str,
+    token_version: int, expires_minutes: int = 60,
+) -> str:
+    if type(expires_minutes) is not int or not 1 <= expires_minutes <= 7 * 24 * 60:
+        raise ValueError("Invalid role token lifetime")
+    now = int(datetime.now(timezone.utc).timestamp())
+    header = b64url_encode(b'{"alg":"HS256","typ":"JWT"}')
+    payload = b64url_encode(json.dumps({
+        "iss": "drmomenul-api", "aud": f"drmomenul-{role}", "sub": account_id,
+        "jti": uuid4().hex, "role": role, "tv": token_version, "cid": candidate_id,
+        "iat": now, "exp": now + expires_minutes * 60,
+    }, separators=(",", ":")).encode())
+    signed = f"{header}.{payload}"
+    signature = hmac.new(get_role_secret(role).encode(), signed.encode(), hashlib.sha256)
+    return f"{signed}.{b64url_encode(signature.digest())}"
+
+
+def verify_role_token(token: str, expected_role: Optional[str]) -> Dict[str, Any]:
+    # Use the unverified claim only to select a key from the fixed role allowlist.
+    try:
+        if len(token) > 4096:
+            raise ValueError
+        _, encoded, _ = token.split(".")
+        role = json.loads(b64url_decode(encoded))["role"]
+        if role not in _ROLES:
+            raise ValueError
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise HTTPException(401, "Invalid role token") from None
+
+    try:
+        secret = get_role_secret(role)
+    except RuntimeError:
+        raise HTTPException(503, "Account authentication unavailable") from None
+    payload = verify_candidate_token(token, secret=secret, required_scope=None)
+    jti = payload.get("jti")
+    cid = payload.get("cid")
+    if (
+        payload.get("iss") != "drmomenul-api"
+        or payload.get("aud") != f"drmomenul-{role}"
+        or not isinstance(jti, str) or not 1 <= len(jti) <= 64
+        or len(payload["sub"]) > 36
+        or type(payload.get("tv")) is not int or payload["tv"] < 1
+        or type(payload["exp"]) is not int
+        or "cid" not in payload
+        or (cid is not None and (not isinstance(cid, str) or not 1 <= len(cid) <= 36))
+    ):
+        raise HTTPException(401, "Invalid role token claims")
+    if expected_role is not None and role != expected_role:
+        raise HTTPException(403, "Account role is forbidden")
+    return payload
+
+
+async def get_authenticated_account(
+    authorization: Annotated[Optional[str], Header()] = None,
+    db: AsyncSession = Depends(get_db),
+) -> tuple[Account, Dict[str, Any]]:
+    parts = (authorization or "").split()
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        raise HTTPException(401, "Bearer token required")
+    payload = verify_role_token(parts[1], None)
+    account = await db.get(Account, payload["sub"])
+    if (
+        account is None or account.status != "ACTIVE"
+        or account.token_version != payload["tv"] or account.role != payload["role"]
+        or await db.get(RevokedToken, payload["jti"]) is not None
+    ):
+        raise HTTPException(401, "Account token is no longer valid")
+    return account, payload
+
+
+def _require_role(role: str):
+    async def dependency(
+        principal: tuple[Account, Dict[str, Any]] = Depends(get_authenticated_account),
+    ) -> Account:
+        account, _ = principal
+        if account.role != role:
+            raise HTTPException(403, "Account role is forbidden")
+        return account
+
+    return dependency
+
+
+require_study_learner = _require_role("learner")
+require_admin = _require_role("admin")
+require_developer = _require_role("developer")

@@ -213,6 +213,14 @@ class BaseRetrievalService(ABC):
         """Return total chunks indexed."""
         pass
 
+    def get_surgical_chunk_count(self) -> int:
+        """Return total surgical corpus chunks indexed when dual-corpus retrieval is enabled."""
+        return 0
+
+    def retrieve_surgical(self, query: str, top_k: int = 5) -> Tuple[str, List[RetrievedEvidenceChunk]]:
+        """Retrieve top_k passages from DR_MOMENUL_ISLAM_SURGICAL_CORPUS (strictly isolated from NHS Health Info)."""
+        return "", []
+
 APPROVED_HF_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     "intfloat/multilingual-e5-small": {
         "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
@@ -386,6 +394,10 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
         self._retrieve_cache: "OrderedDict[str, Tuple[float, str, List[RetrievedEvidenceChunk]]]" = OrderedDict()
         self._retrieve_cache_maxsize = 256
         self._retrieve_cache_ttl_seconds = 300.0
+        self._surgical_load_lock = threading.Lock()
+        self._surgical_chunks: Optional[List[Dict[str, Any]]] = None
+        self._surgical_chunks_by_id: Optional[Dict[str, Dict[str, Any]]] = None
+        self._surgical_embeddings: Any = None
 
         if (SentenceTransformer is None or CrossEncoder is None) and is_production_environment():
             raise RuntimeError(
@@ -555,6 +567,96 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
                 self._retrieve_cache.popitem(last=False)
 
         return norm_query, evidence_list
+
+    def _ensure_surgical_loaded(self) -> None:
+        """Lazily load and SHA-256 verify DR_MOMENUL_ISLAM_SURGICAL_CORPUS with memory-mapped vectors."""
+        if self._surgical_chunks is not None and self._surgical_embeddings is not None:
+            return
+        with self._surgical_load_lock:
+            if self._surgical_chunks is not None and self._surgical_embeddings is not None:
+                return
+            manifest_path = os.path.abspath(settings.SURGICAL_CORPUS_MANIFEST_PATH)
+            embeddings_path = os.path.abspath(settings.SURGICAL_EMBEDDINGS_PATH)
+            expected_manifest_sha = "8a886b18366c91110a860d9c8c75e5f88cdbfe6dbb3f2f03ee6e75f643ec8c72"
+            expected_embeddings_sha = "bab7702658bb5c87248b991659d987150a280bc944c2e50863786e0098a01bd1"
+            if not os.path.exists(manifest_path) or not os.path.exists(embeddings_path):
+                raise RuntimeError("SURGICAL_CORPUS_MISSING: Surgical manifest or embeddings file not found.")
+            if _sha256_file(manifest_path) != expected_manifest_sha:
+                raise RuntimeError("SECURITY_SURGICAL_MANIFEST_DIGEST_MISMATCH")
+            if _sha256_file(embeddings_path) != expected_embeddings_sha:
+                raise RuntimeError("SECURITY_SURGICAL_EMBEDDINGS_DIGEST_MISMATCH")
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                raw_chunks = json.load(mf)
+            if not isinstance(raw_chunks, list) or not raw_chunks:
+                raise RuntimeError("SURGICAL_CORPUS_INVALID: Surgical manifest must be a non-empty list.")
+            mmap_mode = "r" if settings.SURGICAL_EMBEDDINGS_MMAP else None
+            embs = np.load(embeddings_path, mmap_mode=mmap_mode)
+            if len(raw_chunks) != int(embs.shape[0]):
+                raise RuntimeError("SURGICAL_CORPUS_ALIGNMENT_ERROR: Chunk count and embedding rows differ.")
+            self._surgical_chunks = raw_chunks
+            self._surgical_chunks_by_id = {c["chunk_id"]: c for c in raw_chunks}
+            self._surgical_embeddings = embs
+            print(f"[RetrievalService] Loaded {len(raw_chunks)} surgical corpus chunks ({embs.shape}).")
+
+    def get_surgical_chunk_count(self) -> int:
+        if self._surgical_chunks is not None:
+            return len(self._surgical_chunks)
+        manifest_path = os.path.abspath(settings.SURGICAL_CORPUS_MANIFEST_PATH)
+        if os.path.exists(manifest_path):
+            try:
+                self._ensure_surgical_loaded()
+                return len(self._surgical_chunks or [])
+            except Exception:
+                return 0
+        return 0
+
+    def retrieve_surgical(self, query: str, top_k: int = 5) -> Tuple[str, List[RetrievedEvidenceChunk]]:
+        """Retrieve strictly from DR_MOMENUL_ISLAM_SURGICAL_CORPUS (Ward Notes & Bailey & Love)."""
+        self._ensure_surgical_loaded()
+        assert self._surgical_chunks is not None and self._surgical_chunks_by_id is not None
+
+        clean_query = query.strip()
+        q_emb = self.dense_model.encode([f"query: {clean_query}"], normalize_embeddings=True)
+        dense_scores = np.dot(q_emb, self._surgical_embeddings.T)[0]
+        top_indices = np.argsort(-dense_scores)[: settings.SURGICAL_DENSE_K]
+        cand_cids = [self._surgical_chunks[int(idx)]["chunk_id"] for idx in top_indices]
+        cand_dense = [float(dense_scores[int(idx)]) for idx in top_indices]
+
+        pairs = [[clean_query, self._surgical_chunks_by_id[cid]["text"]] for cid in cand_cids]
+        bucket_order = sorted(range(len(pairs)), key=lambda idx: len(pairs[idx][1]))
+        bucketed_pairs = [pairs[idx] for idx in bucket_order]
+        bucketed_scores = self.reranker.predict(bucketed_pairs, batch_size=5)
+        raw_rerank = [0.0] * len(pairs)
+        for pos, orig_idx in enumerate(bucket_order):
+            raw_rerank[orig_idx] = float(bucketed_scores[pos])
+
+        blended: List[float] = []
+        overlaps: List[float] = []
+        for cid, r_score, d_score in zip(cand_cids, raw_rerank, cand_dense):
+            ov = compute_token_overlap(clean_query, self._surgical_chunks_by_id[cid]["text"])
+            overlaps.append(ov)
+            blended.append(float(r_score) + settings.LAMBDA_DENSE_FUSION * d_score + settings.ALPHA_LEXICAL_OVERLAP * ov)
+
+        order = np.argsort(-np.array(blended))[:top_k]
+        results: List[RetrievedEvidenceChunk] = []
+        for rank_idx, i in enumerate(order, start=1):
+            cid = cand_cids[int(i)]
+            c_info = self._surgical_chunks_by_id[cid]
+            title = c_info.get("source_title", "Surgical Reference").replace("\n", " ").strip()
+            results.append(
+                RetrievedEvidenceChunk(
+                    rank=rank_idx,
+                    chunk_id=cid,
+                    parent_source_id=c_info["parent_source_id"],
+                    source_title=title,
+                    source_url=c_info.get("requested_url", ""),
+                    text=c_info["text"],
+                    rerank_score=round(min(1.0, max(0.0, float(blended[int(i)]))), 4),
+                    raw_dense_score=round(float(cand_dense[int(i)]), 4),
+                    lexical_overlap=round(float(overlaps[int(i)]), 4),
+                )
+            )
+        return clean_query.lower(), results
 
 # Singleton instance
 _retrieval_service_instance: Optional[BaseRetrievalService] = None

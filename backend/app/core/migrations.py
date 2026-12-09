@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -39,7 +39,8 @@ except ImportError:
     )
 
 
-BASELINE_REVISION = "0002_retention_purge"
+BASELINE_REVISION = "0003_accounts_rbac_study"
+RETENTION_REVISION = "0002_retention_purge"
 LEGACY_0001_REVISION = "0001_initial_viva_schema"
 _RETENTION_0002_INDEX_NAMES = frozenset(
     {
@@ -102,7 +103,7 @@ class ExpectedTableSpec:
     indexes: tuple[ExpectedIndexSpec, ...] = ()
 
 
-EXPECTED_SCHEMA_TABLES: tuple[ExpectedTableSpec, ...] = (
+_RETENTION_SCHEMA_TABLES: tuple[ExpectedTableSpec, ...] = (
     ExpectedTableSpec(
         name="candidates",
         pk_columns=("id",),
@@ -301,6 +302,93 @@ EXPECTED_SCHEMA_TABLES: tuple[ExpectedTableSpec, ...] = (
     ),
 )
 
+_CANDIDATES_0002 = _RETENTION_SCHEMA_TABLES[0]
+EXPECTED_SCHEMA_TABLES: tuple[ExpectedTableSpec, ...] = (
+    replace(
+        _CANDIDATES_0002,
+        columns=(*_CANDIDATES_0002.columns, ExpectedColumnSpec("account_id", "string", True, length=36)),
+        fks=(ExpectedFKSpec(("account_id",), "accounts", ("id",), "SET NULL", "candidates_account_id_fkey"),),
+        indexes=(*_CANDIDATES_0002.indexes, ExpectedIndexSpec("ix_candidates_account_id", ("account_id",), False)),
+    ),
+    *_RETENTION_SCHEMA_TABLES[1:],
+    ExpectedTableSpec(
+        "accounts", ('id',), "accounts_pkey",
+        columns=(
+            ExpectedColumnSpec("id", "string", False, length=36),
+            ExpectedColumnSpec("email", "string", False, length=255),
+            ExpectedColumnSpec("password_hash", "string", False, length=255),
+            ExpectedColumnSpec("role", "string", False, length=32, default_pattern="^learner$|^'learner'(?:::character varying)?$"),
+            ExpectedColumnSpec("status", "string", False, length=32, default_pattern="^ACTIVE$|^'ACTIVE'(?:::character varying)?$"),
+            ExpectedColumnSpec("token_version", "integer", False, default_pattern="^1$|^'1'(?:::character varying)?$"),
+            ExpectedColumnSpec("created_at", "datetime_tz", False),
+        ),
+        uniques=(
+            ExpectedUniqueSpec("uq_accounts_email", ('email',)),
+        ),
+    ),
+    ExpectedTableSpec(
+        "study_entitlements", ('id',), "study_entitlements_pkey",
+        columns=(
+            ExpectedColumnSpec("id", "string", False, length=36),
+            ExpectedColumnSpec("account_id", "string", False, length=36),
+            ExpectedColumnSpec("plan_code", "string", False, length=32, default_pattern="^FREE_TRIAL$|^'FREE_TRIAL'(?:::character varying)?$"),
+            ExpectedColumnSpec("status", "string", False, length=32, default_pattern="^ACTIVE$|^'ACTIVE'(?:::character varying)?$"),
+            ExpectedColumnSpec("free_turns_limit", "integer", False, default_pattern="^5$|^'5'(?:::character varying)?$"),
+            ExpectedColumnSpec("free_turns_used", "integer", False, default_pattern="^0$|^'0'(?:::character varying)?$"),
+            ExpectedColumnSpec("expires_at", "datetime_tz", True),
+            ExpectedColumnSpec("version", "integer", False, default_pattern="^1$|^'1'(?:::character varying)?$"),
+            ExpectedColumnSpec("updated_at", "datetime_tz", False),
+        ),
+        fks=(ExpectedFKSpec(("account_id",), "accounts", ("id",), "CASCADE", "study_entitlements_account_id_fkey"),),
+        uniques=(
+            ExpectedUniqueSpec("uq_study_entitlements_account_id", ('account_id',)),
+        ),
+        checks=(
+            ExpectedCheckSpec("chk_study_entitlements_limit_nonneg", "free_turns_limit"),
+            ExpectedCheckSpec("chk_study_entitlements_used_nonneg", "free_turns_used"),
+        ),
+    ),
+    ExpectedTableSpec(
+        "study_usage_ledger", ('id',), "study_usage_ledger_pkey",
+        columns=(
+            ExpectedColumnSpec("id", "string", False, length=36),
+            ExpectedColumnSpec("account_id", "string", False, length=36),
+            ExpectedColumnSpec("idempotency_key", "string", False, length=128),
+            ExpectedColumnSpec("outcome_type", "string", False, length=32),
+            ExpectedColumnSpec("credits_delta", "integer", False),
+            ExpectedColumnSpec("request_digest", "string", False, length=64),
+            ExpectedColumnSpec("created_at", "datetime_tz", False),
+        ),
+        fks=(ExpectedFKSpec(("account_id",), "accounts", ("id",), "CASCADE", "study_usage_ledger_account_id_fkey"),),
+        uniques=(
+            ExpectedUniqueSpec("uq_study_usage_account_idem", ('account_id', 'idempotency_key')),
+        ),
+    ),
+    ExpectedTableSpec(
+        "admin_audit_logs", ('id',), "admin_audit_logs_pkey",
+        columns=(
+            ExpectedColumnSpec("id", "string", False, length=36),
+            ExpectedColumnSpec("actor_account_id", "string", True, length=36),
+            ExpectedColumnSpec("actor_role", "string", False, length=32),
+            ExpectedColumnSpec("action", "string", False, length=64),
+            ExpectedColumnSpec("target_account_id", "string", True, length=36),
+            ExpectedColumnSpec("details_json", "json", False),
+            ExpectedColumnSpec("created_at", "datetime_tz", False),
+        ),
+        fks=(ExpectedFKSpec(("actor_account_id",), "accounts", ("id",), "SET NULL", "admin_audit_logs_actor_account_id_fkey"),),
+    ),
+    ExpectedTableSpec(
+        "revoked_tokens", ('jti',), "revoked_tokens_pkey",
+        columns=(
+            ExpectedColumnSpec("jti", "string", False, length=64),
+            ExpectedColumnSpec("account_id", "string", False, length=36),
+            ExpectedColumnSpec("expires_at", "datetime_tz", False),
+            ExpectedColumnSpec("created_at", "datetime_tz", False),
+        ),
+        fks=(ExpectedFKSpec(("account_id",), "accounts", ("id",), "CASCADE", "revoked_tokens_account_id_fkey"),),
+    ),
+)
+
 
 def _strip_outer_parens(expr: str) -> str:
     s = expr.strip()
@@ -421,12 +509,17 @@ def _check_validator(validator_key: str, sqltext: Optional[str]) -> bool:
         return _is_positive_idle_ttl_expr(sqltext)
     if validator_key == "evaluation_score_bounds":
         return validate_evaluation_score_bounds_expr(sqltext)
+    if validator_key in {"free_turns_limit", "free_turns_used"}:
+        normalized = re.sub(r"[\s()]", "", sqltext or "").lower()
+        return normalized == f"{validator_key}>=0"
     return False
 
 
 def _schema_tables_for_revision(target_revision: Optional[str]) -> tuple[ExpectedTableSpec, ...]:
     if target_revision is None or target_revision == BASELINE_REVISION:
         return EXPECTED_SCHEMA_TABLES
+    if target_revision == RETENTION_REVISION:
+        return _RETENTION_SCHEMA_TABLES
     if target_revision == LEGACY_0001_REVISION:
         return tuple(
             ExpectedTableSpec(
@@ -441,7 +534,7 @@ def _schema_tables_for_revision(target_revision: Optional[str]) -> tuple[Expecte
                     idx for idx in t.indexes if idx.name not in _RETENTION_0002_INDEX_NAMES
                 ),
             )
-            for t in EXPECTED_SCHEMA_TABLES
+            for t in _RETENTION_SCHEMA_TABLES
         )
     raise ValueError(f"Unsupported target schema revision for verification: {target_revision!r}")
 
@@ -454,7 +547,7 @@ def collect_schema_invariant_errors(
     """
     Pure read-only exact structural & semantic schema verifier across all 7 ORM tables.
     Enforces exact parity (zero missing AND zero unexpected objects) across:
-      - Managed tables in current_schema() (only the 7 ORM tables + alembic_version permitted),
+      - Managed tables in current_schema() (only the revision’s ORM tables and alembic_version permitted),
       - Column names, types, nullability, and server defaults (no unexpected defaults),
       - Primary keys, Foreign keys (+ ON DELETE), Unique constraints, Validated CHECK constraints,
       - Explicit indexes (excluding PostgreSQL constraint-backing indexes reported via duplicates_constraint),
@@ -567,6 +660,14 @@ def collect_schema_invariant_errors(
             errors.append(f"{tname}: expected PK name {table_spec.pg_pk_name!r}, got {pk.get('name')!r}")
 
         actual_fks = inspector.get_foreign_keys(tname)
+        sqlite_delete_actions = {}
+        if dialect_name == "sqlite":
+            # SQLite reflection omits ON DELETE for inline REFERENCES added by ALTER TABLE.
+            quoted_table = sync_conn.dialect.identifier_preparer.quote(tname)
+            sqlite_delete_actions = {
+                (row["from"], row["table"], row["to"]): row["on_delete"]
+                for row in sync_conn.exec_driver_sql(f"PRAGMA foreign_key_list({quoted_table})").mappings()
+            }
         expected_fk_sigs = {
             (fk.constrained_columns, fk.referred_table, fk.referred_columns)
             for fk in table_spec.fks
@@ -597,6 +698,11 @@ def collect_schema_invariant_errors(
                 )
                 continue
             actual_ondelete = ((matched_fk.get("options") or {}).get("ondelete") or "").upper() or None
+            if dialect_name == "sqlite" and len(fk_spec.constrained_columns) == 1:
+                action = sqlite_delete_actions.get(
+                    (fk_spec.constrained_columns[0], fk_spec.referred_table, fk_spec.referred_columns[0])
+                )
+                actual_ondelete = None if action == "NO ACTION" else action
             if actual_ondelete != fk_spec.ondelete:
                 errors.append(
                     f"{tname}: FK {fk_spec.constrained_columns} expected ondelete={fk_spec.ondelete!r}, got {actual_ondelete!r}"

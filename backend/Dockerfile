@@ -44,9 +44,9 @@ RUN if [ "$PRELOAD_HF_MODELS" = "true" ]; then \
 EXPOSE 8000
 
 # Readiness health check (note: checks DB, surgical manifest/embeddings SHA-256, and
-# GEMINI_API_KEY only when GENERATION_ENABLED=true; does not establish full viva /turns availability)
+# auth secret, plus GEMINI_API_KEY when GENERATION_ENABLED=true; does not establish full viva /turns availability)
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 \
     CMD python -c "import os, urllib.request; port = os.environ.get('PORT', '8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/api/v1/ready', timeout=8)" || exit 1
 
 # Apply Alembic migrations (idempotent at head) then run single-worker Uvicorn server
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1"]

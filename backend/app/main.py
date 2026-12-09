@@ -17,14 +17,14 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
-from app.core.auth import verify_candidate_token
+from app.core.auth import validate_startup_secrets, verify_candidate_token
 from app.core.config import (
     SecurityConfigSnapshot,
-    canonicalize_ip_address,
     canonicalize_ip_token,
     compute_database_env_fingerprint,
     is_production_environment,
     parse_trusted_proxy_networks,
+    resolve_client_identity_ip_from_scope as _resolve_client_identity_ip,
     resolve_database_config,
     resolve_security_config,
     settings,
@@ -380,38 +380,6 @@ def _format_trusted_proxy_label(net: Union[ipaddress.IPv4Network, ipaddress.IPv6
     return net.compressed
 
 
-def _coerce_trusted_networks(
-    trusted_proxies: Any,
-) -> Tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...]:
-    if not trusted_proxies:
-        return ()
-    if isinstance(trusted_proxies, tuple) and all(
-        isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network)) for item in trusted_proxies
-    ):
-        return trusted_proxies
-    nets: List[Union[ipaddress.IPv4Network, ipaddress.IPv6Network]] = []
-    for item in trusted_proxies:
-        if isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
-            nets.append(item)
-        else:
-            nets.extend(parse_trusted_proxy_networks(str(item)))
-    return tuple(dict.fromkeys(nets))
-
-
-def _ip_in_trusted_networks(
-    ip_obj: Union[ipaddress.IPv4Address, ipaddress.IPv6Address],
-    trusted_networks: Tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...],
-) -> bool:
-    for net in trusted_networks:
-        if isinstance(ip_obj, ipaddress.IPv4Address) and isinstance(net, ipaddress.IPv4Network):
-            if ip_obj in net:
-                return True
-        elif isinstance(ip_obj, ipaddress.IPv6Address) and isinstance(net, ipaddress.IPv6Network):
-            if ip_obj in net:
-                return True
-    return False
-
-
 def _validate_positive_int(val: Any, name: str) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
         raise ValueError(f"{name} must be a positive integer, got {val!r}")
@@ -496,43 +464,6 @@ class SlidingWindowRateLimiter:
             return True, remaining, 0
 
 
-def _resolve_client_identity_ip(scope: Scope, trusted_proxies: Any) -> str:
-    client = scope.get("client")
-    raw_peer = client[0] if isinstance(client, (tuple, list)) and client and isinstance(client[0], str) else "unknown"
-    try:
-        peer_obj = canonicalize_ip_address(raw_peer)
-        peer_ip = peer_obj.compressed
-    except ValueError:
-        return raw_peer
-
-    trusted_nets = _coerce_trusted_networks(trusted_proxies)
-    if not trusted_nets or not _ip_in_trusted_networks(peer_obj, trusted_nets):
-        return peer_ip
-
-    xff_vals: List[str] = []
-    for k, v in scope.get("headers") or ():
-        if k.lower() == b"x-forwarded-for":
-            try:
-                xff_vals.append(v.decode("ascii", errors="strict"))
-            except UnicodeDecodeError:
-                return peer_ip
-    if not xff_vals:
-        return peer_ip
-
-    raw_hops = [h.strip() for part in xff_vals for h in part.split(",")]
-    if not raw_hops or any(not h for h in raw_hops):
-        return peer_ip
-
-    for hop in reversed(raw_hops):
-        try:
-            hop_obj = canonicalize_ip_address(hop)
-        except ValueError:
-            return peer_ip
-        if not _ip_in_trusted_networks(hop_obj, trusted_nets):
-            return hop_obj.compressed
-    return peer_ip
-
-
 def _extract_verified_candidate_sub(scope: Scope) -> Optional[str]:
     """Extracts verified Bearer candidate `sub` for per-candidate bucket isolation without trusting forged tokens."""
     auth_val: Optional[str] = None
@@ -545,7 +476,7 @@ def _extract_verified_candidate_sub(scope: Scope) -> Optional[str]:
             break
     if not auth_val:
         return None
-    parts = auth_val.strip().split(" ")
+    parts = auth_val.strip().split(None, 1)
     if len(parts) != 2 or parts[0].lower() != "bearer":
         return None
     token = parts[1].strip()
@@ -851,6 +782,7 @@ async def lifespan(app: FastAPI):
             )
 
         validate_b1_transaction_generation_policy()
+        validate_startup_secrets()
 
         # 1. Start bounded retrieval executor (fails if prior incomplete drain is still running)
         start_retrieval_executor()
@@ -1055,6 +987,15 @@ def create_app(
 
     app_instance.include_router(compat_router, prefix="/api")
     app_instance.include_router(api_router, prefix=settings.API_V1_PREFIX)
+
+    from app.api.auth_routes import router as auth_router
+    from app.api.role_routes import admin_router, dev_router
+    from app.api.study_routes import router as study_router
+
+    app_instance.include_router(auth_router, prefix=settings.API_V1_PREFIX)
+    app_instance.include_router(study_router, prefix=settings.API_V1_PREFIX)
+    app_instance.include_router(admin_router, prefix=settings.API_V1_PREFIX)
+    app_instance.include_router(dev_router, prefix=settings.API_V1_PREFIX)
 
     @app_instance.get("/")
     def root():
