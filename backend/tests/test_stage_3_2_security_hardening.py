@@ -296,6 +296,8 @@ async def test_production_app_security_headers_cors_docs_and_error_sanitization(
         "ENABLE_HSTS": "true",
         "TRUSTED_PROXY_CIDRS": "10.0.0.0/8",
         "VIVA_AUTH_SECRET": "prod-test-secret-material-at-least-32-bytes",
+        "ADMIN_JWT_SECRET": "prod-test-admin-secret-at-least-32-bytes",
+        "DEV_JWT_SECRET": "prod-test-dev-secret-at-least-32-bytes!!",
         "GEMINI_API_KEY": "gm-secret-sentinel-value-987654",
     }
     with patch.dict(os.environ, prod_env, clear=True):
@@ -554,6 +556,8 @@ async def test_readiness_checks_auth_secret_with_generation_disabled(
     monkeypatch.setenv("GENERATION_ENABLED", "false")
     monkeypatch.delenv("JWT_HMAC_SECRET", raising=False)
     monkeypatch.delenv("VIVA_AUTH_SECRET", raising=False)
+    monkeypatch.setenv("ADMIN_JWT_SECRET", "test-admin-secret-for-readiness-only")
+    monkeypatch.setenv("DEV_JWT_SECRET", "test-dev-secret-for-readiness-only!!")
     if secret is not None:
         monkeypatch.setenv("VIVA_AUTH_SECRET", secret)
 

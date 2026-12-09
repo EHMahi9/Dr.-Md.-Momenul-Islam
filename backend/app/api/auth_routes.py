@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
@@ -59,6 +59,22 @@ class Credentials(BaseModel):
         return value
 
 
+class RegisterCredentials(Credentials):
+    password: str = Field(min_length=8, max_length=1024)
+
+
+class ChangePasswordCredentials(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    current_password: str = Field(min_length=1, max_length=1024)
+    new_password: str = Field(min_length=8, max_length=1024)
+
+    @field_validator("current_password", "new_password")
+    @classmethod
+    def validate_password_encoding(cls, value: str) -> str:
+        return Credentials.validate_password_encoding(value)
+
+
 def account_profile(account: Account, entitlement: StudyEntitlement | None) -> dict:
     limit = entitlement.free_turns_limit if entitlement else 0
     used = entitlement.free_turns_used if entitlement else 0
@@ -93,7 +109,7 @@ async def find_entitlement(db: AsyncSession, account_id: str) -> StudyEntitlemen
 
 
 @router.post("/register", status_code=201)
-async def register(credentials: Credentials, db: DB) -> dict:
+async def register(credentials: RegisterCredentials, db: DB) -> dict:
     password_hash = await run_in_threadpool(hash_password, credentials.password)
     account = Account(email=credentials.email, password_hash=password_hash, role="learner")
     try:
@@ -121,12 +137,39 @@ async def login(credentials: Credentials, db: DB) -> dict:
     )
     if not valid or account is None or account.status != "ACTIVE":
         raise HTTPException(401, "Invalid email or password")
+    return await account_token_response(db, account)
+
+
+async def account_token_response(db: AsyncSession, account: Account) -> dict:
     if account.role != "learner":
         return token_response(account, None, None)
     candidate_id = await db.scalar(select(Candidate.id).where(
         Candidate.account_id == account.id, Candidate.external_id == f"acct-{account.id}",
     ))
     return token_response(account, candidate_id, await find_entitlement(db, account.id))
+
+
+@router.post("/change-password")
+async def change_password(credentials: ChangePasswordCredentials, principal: Principal, db: DB) -> dict:
+    account, _ = principal
+    if not await run_in_threadpool(verify_password, credentials.current_password, account.password_hash):
+        raise HTTPException(401, "Invalid current password")
+    password_hash = await run_in_threadpool(hash_password, credentials.new_password)
+    # Guard against concurrent password resets, role changes and deactivation.
+    result = await db.execute(
+        update(Account)
+        .where(
+            Account.id == account.id, Account.status == "ACTIVE",
+            Account.token_version == account.token_version,
+        )
+        .values(password_hash=password_hash, token_version=Account.token_version + 1)
+    )
+    if result.rowcount != 1:
+        raise HTTPException(401, "Account token is no longer valid")
+    await db.refresh(account)
+    response = await account_token_response(db, account)
+    await db.commit()
+    return response
 
 
 @router.post("/logout", status_code=204)

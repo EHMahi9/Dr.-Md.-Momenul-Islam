@@ -654,3 +654,4 @@ The UI does **NOT** include:
 | Typography | §23 | TO BE DECIDED |
 | Spacing system | §23 | TO BE DECIDED |
 | Icon set | §23 | TO BE DECIDED |
+| Global Account Shell & Mode-Isolated Surgical Study UI (Option B1) | Amendment | Documented in [phase_1_accounts_rbac_and_study_mode.md](decisions/phase_1_accounts_rbac_and_study_mode.md) |

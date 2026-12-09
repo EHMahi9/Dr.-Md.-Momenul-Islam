@@ -1,4 +1,6 @@
 import asyncio
+import os
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
@@ -17,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.api.auth_routes import router
 from app.api.role_routes import admin_router, dev_router
 from app.core.auth import (
-    get_role_secret, hash_password, require_study_learner, validate_startup_secrets, verify_role_token,
+    get_role_secret, hash_password, require_study_learner, validate_startup_secrets, verify_password, verify_role_token,
 )
 from app.core.database import attach_sqlite_foreign_key_listener, get_db
 from app.core.migrations import BASELINE_REVISION, collect_schema_invariant_errors
@@ -245,7 +247,11 @@ def test_account_state_invalidates_token(app_client, change):
 def test_privileged_secrets_fail_closed(monkeypatch, role, name):
     monkeypatch.setenv("ENVIRONMENT", "production")
     monkeypatch.setenv("VIVA_AUTH_SECRET", "learner-test-credential" * 2)
+    monkeypatch.setenv("ADMIN_JWT_SECRET", "admin-test-key-material" * 2)
+    monkeypatch.setenv("DEV_JWT_SECRET", "developer-test-key-material" * 2)
     monkeypatch.delenv(name, raising=False)
+    with pytest.raises(RuntimeError, match=name):
+        validate_startup_secrets()
     with pytest.raises(RuntimeError, match=name):
         get_role_secret(role)
     monkeypatch.setenv(name, "weak")
@@ -286,3 +292,122 @@ def test_sqlite_upgrade_preserves_legacy_candidates_and_matches_schema(via_alemb
                 assert connection.exec_driver_sql("SELECT id FROM candidates").scalar_one() == "legacy"
     finally:
         engine.dispose()
+
+
+
+@pytest.mark.parametrize("password", ["a", "short"])
+def test_short_registration_password(app_client, password):
+    client, _ = app_client
+    response = client.post("/auth/register", json={"email": "student@example.test", "password": password})
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Invalid authentication request"}
+
+
+def test_change_password_revokes_old_tokens(app_client):
+    client, _ = app_client
+    original = register(client)
+    other = login(client, "student")
+    path = "/auth/change-password"
+    new_password = "updated-test-password"
+
+    def change(current, new, headers):
+        return client.post(path, headers=headers, json={"current_password": current, "new_password": new})
+
+    assert change(PASSWORD, new_password, {}).status_code == 401
+    assert change("wrong", new_password, bearer(original)).status_code == 401
+    assert change(PASSWORD, "short", bearer(original)).status_code == 422
+    response = change(PASSWORD, new_password, bearer(original))
+    assert response.status_code == 200
+    fresh = response.json()
+    before = verify_role_token(original["access_token"], "learner")
+    after = verify_role_token(fresh["access_token"], "learner")
+    assert after["tv"] == before["tv"] + 1
+    assert after["cid"] == before["cid"]
+    for token in (original, other):
+        assert client.get("/auth/me", headers=bearer(token)).status_code == 401
+    assert client.get("/auth/me", headers=bearer(fresh)).json() == original["profile"]
+    credentials = {"email": "student@example.test", "password": PASSWORD}
+    assert client.post("/auth/login", json=credentials).status_code == 401
+    assert client.post("/auth/login", json={**credentials, "password": new_password}).status_code == 200
+
+
+def test_production_secrets_must_be_distinct(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("VIVA_AUTH_SECRET", "learner-test-key-material" * 2)
+    monkeypatch.setenv("ADMIN_JWT_SECRET", "admin-test-key-material" * 2)
+    monkeypatch.setenv("DEV_JWT_SECRET", "developer-test-key-material" * 2)
+    validate_startup_secrets()
+    monkeypatch.setenv("ADMIN_JWT_SECRET", os.environ["VIVA_AUTH_SECRET"])
+    with pytest.raises(RuntimeError, match="distinct"):
+        validate_startup_secrets()
+
+
+def test_registration_rate_limit_isolated_from_chat_and_login():
+    from app.main import SlidingWindowRateLimiter, SlidingWindowRateLimitMiddleware
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+
+    @app.post("/api/v1/chat")
+    async def chat():
+        return {"anonymous": True}
+
+    app.add_middleware(
+        SlidingWindowRateLimitMiddleware, limiter=SlidingWindowRateLimiter(),
+        public_max_requests=1, auth_register_max_requests=2,
+    )
+    with TestClient(app) as client:
+        for _ in range(2):
+            assert client.post("/api/v1/auth/register", json={}).status_code == 422
+        blocked = client.post("/api/v1/auth/register", json={
+            "email": "student@example.test", "password": PASSWORD,
+        })
+        assert blocked.status_code == 429
+        assert client.post("/api/v1/auth/login", json={}).status_code == 422
+        assert client.post("/api/v1/chat").status_code == 200
+        assert client.post("/api/v1/chat").status_code == 429
+
+
+def test_manage_accounts_cli(tmp_path):
+    from sqlalchemy.orm import Session
+
+    db_path = tmp_path / "accounts.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    Base.metadata.create_all(engine)
+    script = Path(__file__).resolve().parents[2] / "scripts" / "manage_accounts.py"
+    email = "admin@example.test"
+    env = {
+        **os.environ, "ENVIRONMENT": "test", "DATABASE_URL": f"sqlite+aiosqlite:///{db_path}",
+        "ACCOUNT_TEST_PASSWORD": PASSWORD,
+    }
+
+    def run(*args, password=None):
+        return subprocess.run(
+            [sys.executable, str(script), *args, "--email", email],
+            env=env, input=password, capture_output=True, text=True, timeout=30,
+        )
+
+    created = run("create", "--role", "admin", "--password-env", "ACCOUNT_TEST_PASSWORD")
+    assert created.returncode == 0, created.stderr
+    assert run("create", "--role", "developer", "--password-env", "ACCOUNT_TEST_PASSWORD").returncode == 1
+    with Session(engine) as db:
+        account = db.scalar(select(Account))
+        assert account.role == "admin"
+        assert account.token_version == 1
+        assert verify_password(PASSWORD, account.password_hash)
+
+    new_password = "reset-test-password"
+    reset = run("reset-password", "--password-stdin", password=new_password + "\n")
+    assert reset.returncode == 0, reset.stderr
+    assert run("set-status", "--status", "INACTIVE").returncode == 0
+    assert run("set-role", "--role", "developer").returncode == 0
+    with Session(engine) as db:
+        account = db.scalar(select(Account))
+        assert (account.token_version, account.status, account.role) == (4, "INACTIVE", "developer")
+        assert verify_password(new_password, account.password_hash)
+        assert not verify_password(PASSWORD, account.password_hash)
+        audits = db.scalars(select(AdminAuditLog).order_by(AdminAuditLog.created_at)).all()
+        assert [audit.action for audit in audits] == ["create", "reset-password", "set-status", "set-role"]
+        assert all(audit.actor_role == "operator_cli" and audit.target_account_id == account.id for audit in audits)
+        assert audits[1].details_json == {}
+    engine.dispose()

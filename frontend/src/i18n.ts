@@ -71,6 +71,8 @@ export const SIDEBAR_STRINGS: Record<UiLang, {
   newQuestion: string;
   healthInfo: string;
   vivaPreview: string;
+  studyExamples: string;
+  accountSection: string;
   sessionHistory: string;
   examples: string;
   apiOnline: string;
@@ -86,7 +88,9 @@ export const SIDEBAR_STRINGS: Record<UiLang, {
     closeSidebar: 'Close sidebar',
     newQuestion: 'New Question',
     healthInfo: 'Health Info',
-    vivaPreview: 'Viva Preview',
+    vivaPreview: 'Surgical Study',
+    studyExamples: 'Study Topics',
+    accountSection: 'Account',
     sessionHistory: 'Session History',
     examples: 'Examples',
     apiOnline: 'API Online',
@@ -102,7 +106,9 @@ export const SIDEBAR_STRINGS: Record<UiLang, {
     closeSidebar: 'সাইডবার বন্ধ করুন',
     newQuestion: 'নতুন প্রশ্ন',
     healthInfo: 'স্বাস্থ্য তথ্য',
-    vivaPreview: 'ভাইভা প্রিভিউ',
+    vivaPreview: 'সার্জিক্যাল স্টাডি',
+    studyExamples: 'স্টাডি বিষয়সমূহ',
+    accountSection: 'অ্যাকাউন্ট',
     sessionHistory: 'সেশন ইতিহাস',
     examples: 'উদাহরণ প্রশ্ন',
     apiOnline: 'এপিআই সচল',
@@ -229,7 +235,7 @@ export const UI_STRINGS = {
     emergencyHelpline: 'Emergency Helpline',
     showTranslation: 'Show বাংলা translation',
     hideTranslation: 'Hide বাংলা translation',
-    verifiedBadge: 'Verified NHS Guidance · Extractive',
+    verifiedBadge: 'Verified NHS Sources',
     banglaTranslationNotice: 'যাচাইকৃত এনএইচএস (NHS England) নির্দেশিকার বাংলা অনুবাদ (মূল ইংরেজি উদ্ধৃতি নিচের তথ্যসূত্রে):',
     englishVerbatimNotice: '',
     safetyTitle: 'Safety Notice',
@@ -242,6 +248,11 @@ export const UI_STRINGS = {
     loadSynth: 'Load AI Attribution Clip',
     voiceOfflineBtn: 'Voice Offline',
     provenanceHeading: 'Voice Provenance Comparison',
+    locationLabel: 'Location',
+    symptomLabel: 'Symptom',
+    durationLabel: 'Duration',
+    chunksLabel: 'chunks',
+    detailsEmpty: '',
   },
   bn: {
     clarificationHeader: 'সংক্ষিপ্ত স্পষ্টীকরণ',
@@ -251,7 +262,7 @@ export const UI_STRINGS = {
     emergencyHelpline: 'জরুরি সেবা নম্বর',
     showTranslation: 'English অনুবাদ দেখুন',
     hideTranslation: 'English অনুবাদ লুকান',
-    verifiedBadge: 'যাচাইকৃত এনএইচএস নির্দেশিকা',
+    verifiedBadge: 'যাচাইকৃত এনএইচএস সূত্র',
     banglaTranslationNotice: 'যাচাইকৃত এনএইচএস (NHS England) নির্দেশিকার বাংলা অনুবাদ (মূল ইংরেজি উদ্ধৃতি নিচের তথ্যসূত্রে):',
     englishVerbatimNotice: 'যাচাইকৃত এনএইচএস (NHS England) ইংরেজি মূল নির্দেশিকা (নিরাপত্তার স্বার্থে মূল উৎস অপরিবর্তিত রাখা হয়েছে):',
     safetyTitle: 'নিরাপত্তা সতর্কতা',
@@ -264,6 +275,11 @@ export const UI_STRINGS = {
     loadSynth: 'এআই ভয়েস অডিও শুনুন',
     voiceOfflineBtn: 'ভয়েস অফলাইন',
     provenanceHeading: 'ভয়েস প্রমাণের তুলনা',
+    locationLabel: 'অবস্থান',
+    symptomLabel: 'লক্ষণ',
+    durationLabel: 'স্থায়ীত্ব',
+    chunksLabel: 'অনুচ্ছেদ',
+    detailsEmpty: '',
   },
 };
 
@@ -426,6 +442,127 @@ export const ACTIVE_NHS_TOPICS_LOCALIZED: Array<{ en: string; bn: string }> = [
 
 export const ACTIVE_NHS_TOPICS: string[] = ACTIVE_NHS_TOPICS_LOCALIZED.map((t) => t.en);
 
+export const ACCOUNT_STRINGS: Record<UiLang, {
+  signIn: string;
+  createAccount: string;
+  accountBtn: string;
+  signOut: string;
+  signingOut: string;
+  closeModal: string;
+  modalTitle: string;
+  modalSubtitle: string;
+  signedInAs: string;
+  roleLabels: Record<'learner' | 'admin' | 'developer', string>;
+  planLabels: Record<string, string>;
+  changePassword: string;
+  currentPasswordPlaceholder: string;
+  newPasswordPlaceholder: string;
+  updatePasswordBtn: string;
+  passwordUpdatedMsg: string;
+  logoutPartialWarn: string;
+  sessionLoadError: string;
+  showPassword: string;
+  hidePassword: string;
+  accountDetails: string;
+}> = {
+  en: {
+    signIn: 'Sign In',
+    createAccount: 'Create Account',
+    accountBtn: 'Account',
+    signOut: 'Sign Out',
+    signingOut: 'Signing out...',
+    closeModal: 'Close account dialog',
+    modalTitle: 'Dr. Md. Momenul Islam Account',
+    modalSubtitle: 'One account works across the entire platform. General first-aid guidance remains free and open even without signing in.',
+    signedInAs: 'Signed in as',
+    roleLabels: {
+      learner: 'Learner',
+      admin: 'Administrator',
+      developer: 'Developer',
+    },
+    planLabels: {
+      FREE_TRIAL: 'Free Trial',
+      VOUCHER: 'Study Voucher',
+      SUBSCRIBER: 'Subscriber',
+      SCHOLARSHIP: 'Scholarship',
+    },
+    changePassword: 'Change Password',
+    currentPasswordPlaceholder: 'Current password',
+    newPasswordPlaceholder: 'New password (min 8 characters)',
+    updatePasswordBtn: 'Update Password',
+    passwordUpdatedMsg: 'Password updated cleanly. Previous sessions invalidated.',
+    logoutPartialWarn: 'Signed out locally, but the server token could not be revoked due to a network error.',
+    sessionLoadError: 'Could not verify your session right now due to a temporary network issue.',
+    showPassword: 'Show password',
+    hidePassword: 'Hide password',
+    accountDetails: 'Account & Security',
+  },
+  bn: {
+    signIn: 'সাইন ইন',
+    createAccount: 'অ্যাকাউন্ট খুলুন',
+    accountBtn: 'অ্যাকাউন্ট',
+    signOut: 'লগ আউট',
+    signingOut: 'লগ আউট হচ্ছে...',
+    closeModal: 'বন্ধ করুন',
+    modalTitle: 'ডা. মো. মোমেনুল ইসলাম অ্যাকাউন্ট',
+    modalSubtitle: 'পুরো অ্যাপ জুড়ে একটিই অ্যাকাউন্ট ব্যবহার করুন। জরুরি ও সাধারণ স্বাস্থ্য তথ্য সাইন ইন ছাড়াও সবার জন্য উন্মুক্ত ও বিনামূল্যে।',
+    signedInAs: 'সক্রিয় অ্যাকাউন্ট',
+    roleLabels: {
+      learner: 'শিক্ষার্থী',
+      admin: 'অ্যাডমিন',
+      developer: 'ডেভেলপার',
+    },
+    planLabels: {
+      FREE_TRIAL: 'ফ্রি ট্রায়াল',
+      VOUCHER: 'স্টাডি ভাউচার',
+      SUBSCRIBER: 'সাবস্ক্রাইবার',
+      SCHOLARSHIP: 'স্কলারশিপ',
+    },
+    changePassword: 'পাসওয়ার্ড পরিবর্তন',
+    currentPasswordPlaceholder: 'বর্তমান পাসওয়ার্ড',
+    newPasswordPlaceholder: 'নতুন পাসওয়ার্ড (কমপক্ষে ৮ অক্ষর)',
+    updatePasswordBtn: 'পাসওয়ার্ড হালনাগাদ করুন',
+    passwordUpdatedMsg: 'পাসওয়ার্ড সফলভাবে পরিবর্তিত হয়েছে। আগের সেশনগুলো বাতিল করা হয়েছে।',
+    logoutPartialWarn: 'স্থানীয় সেশন বন্ধ হয়েছে, তবে নেটওয়ার্ক ত্রুটির কারণে সার্ভার টোকেন বাতিল করা যায়নি।',
+    sessionLoadError: 'সাময়িক সংযোগ সমস্যার কারণে সেশন যাচাই করা যায়নি।',
+    showPassword: 'পাসওয়ার্ড দেখান',
+    hidePassword: 'পাসওয়ার্ড লুকান',
+    accountDetails: 'অ্যাকাউন্ট ও নিরাপত্তা',
+  },
+};
+
+export const STUDY_QUICK_TOPICS: Array<{
+  id: string;
+  labelEn: string;
+  labelBn: string;
+  prompt: string;
+}> = [
+  {
+    id: 'hesselbach',
+    labelEn: "Hesselbach's triangle",
+    labelBn: 'হেসেলবাখের ত্রিভুজ',
+    prompt: "Describe the anatomical boundaries of Hesselbach's triangle and clinical significance in hernia.",
+  },
+  {
+    id: 'hernia-diff',
+    labelEn: 'Indirect vs direct hernia',
+    labelBn: 'ইনডাইরেক্ট বনাম ডাইরেক্ট হার্নিয়া',
+    prompt: 'Differentiate indirect and direct inguinal hernia relative to the inferior epigastric vessels and surgical repair.',
+  },
+  {
+    id: 'burns-fluid',
+    labelEn: 'Burns resuscitation',
+    labelBn: 'বার্ন ফ্লুইড রিসাসিটেশন',
+    prompt: 'Outline initial airway, cooling, and fluid resuscitation principles for acute major thermal burns.',
+  },
+  {
+    id: 'cholecystitis',
+    labelEn: 'Acute cholecystitis',
+    labelBn: 'অ্যাকিউট কোলেসিস্টাইটিস',
+    prompt: 'Explain the pathophysiology, Murphy sign, and management pathway for acute calculous cholecystitis.',
+  },
+];
+
 export const STUDY_STRINGS: Record<UiLang, {
   badge: string;
   healthAlwaysFreeBadge: string;
@@ -439,6 +576,8 @@ export const STUDY_STRINGS: Record<UiLang, {
   benefit3: string;
   signInTab: string;
   registerTab: string;
+  emailLabel: string;
+  passwordLabel: string;
   emailPlaceholder: string;
   passwordPlaceholder: string;
   signInBtn: string;
@@ -448,7 +587,9 @@ export const STUDY_STRINGS: Record<UiLang, {
   subscribedBadge: (plan: string) => string;
   quotaReachedTitle: string;
   quotaReachedBody: string;
+  studyPromptLabel: string;
   studyPromptPlaceholder: string;
+  candidateAnswerLabel: string;
   candidateAnswerPlaceholder: string;
   askStudyBtn: string;
   noCreditUsedNotice: string;
@@ -458,64 +599,118 @@ export const STUDY_STRINGS: Record<UiLang, {
   adminPrivacyNote: string;
   devConsoleTitle: string;
   devPrivacyNote: string;
+  colAccount: string;
+  colPlan: string;
+  colUsage: string;
+  colActions: string;
+  addVoucherBtn: string;
+  activateSubBtn: string;
+  roleAccountTag: string;
+  schemaRevisionLabel: string;
+  activeNhsCorpusLabel: string;
+  accountsLedgerLabel: string;
+  chunksUnit: string;
+  sourcesUnit: string;
+  rubricLabel: string;
+  anatomicalAccuracyLabel: string;
+  evidenceAdherenceLabel: string;
+  studyTopicsLabel: string;
+  retryBtn: string;
+  englishSourceNote: string;
+  outcomeDelivered: string;
+  outcomeReplay: string;
+  outcomeEmpty: string;
+  outcomeSafety: string;
+  emptyAccounts: string;
 }> = {
   en: {
-    badge: 'Study Mode ($0 Extractive Beta)',
+    badge: 'Surgical Study & Viva',
     healthAlwaysFreeBadge: 'Health Info: Always Free',
-    title: 'Learn Medicine — Dr. Md. Momenul Islam Surgical Viva',
-    subtitle: 'First 5 substantive Study queries are free per verified account; Health Info remains 100% free and anonymous for everyone.',
-    backToHealth: 'Health Info Mode',
-    checkingSession: 'Checking Study account session...',
-    tierBenefitsTitle: 'Two User Tiers & Provenance',
-    benefit1: 'Health Info mode stays completely free and account-free for everyone.',
-    benefit2: 'Study Mode grants 5 free substantive turns across 7,962 Ward Notes & Bailey & Love chunks.',
-    benefit3: 'Bedside Ward Notes and Textbook sources are labeled separately; personal symptom prompts never deduct credits.',
+    title: 'Surgical Viva & Ward Note Practice',
+    subtitle: 'First 5 substantive Study queries are free per account; Health Info remains open and free for everyone.',
+    backToHealth: 'Switch to Health Info',
+    checkingSession: 'Verifying account session...',
+    tierBenefitsTitle: 'Two Clear Modes & Verified Sources',
+    benefit1: 'Health Info remains open, anonymous, and completely free for emergency and general NHS care guidance.',
+    benefit2: 'Surgical Study unlocks 5 free grounded queries across 7,962 Dr. Momenul Ward Notes & Bailey & Love excerpts.',
+    benefit3: 'Bedside Ward Notes and Reference Textbook citations are shown separately; personal clinical prompts cost 0 credits.',
     signInTab: 'Sign In',
     registerTab: 'Create Free Account (5 Turns)',
-    emailPlaceholder: 'Email address',
-    passwordPlaceholder: 'Password (min 8 chars)',
-    signInBtn: 'Sign In to Study Mode',
-    registerBtn: 'Start Free 5-Turn Study Trial',
+    emailLabel: 'Email address',
+    passwordLabel: 'Password',
+    emailPlaceholder: 'you@example.com',
+    passwordPlaceholder: 'Minimum 8 characters',
+    signInBtn: 'Sign In to Workspace',
+    registerBtn: 'Create Free 5-Turn Account',
     signOut: 'Sign Out',
-    freeRemainingBadge: (rem, lim) => `${rem} / ${lim} Free Turns Left`,
-    subscribedBadge: (plan) => `${plan} Active`,
+    freeRemainingBadge: (rem, lim) => `${rem} / ${lim} free turns left`,
+    subscribedBadge: (plan) => `${plan} active`,
     quotaReachedTitle: '5 Free Study Turns Completed — Subscription or Voucher Required',
-    quotaReachedBody: 'Your 5 free Study Mode turns have been used. Contact Admin for a Study Voucher or activate a subscription once billing launches. Free Health Info remains unlimited.',
+    quotaReachedBody: 'Your 5 free Surgical Study turns have been used. Contact Admin for a voucher or upgrade once billing launches. Free Health Info remains unlimited.',
+    studyPromptLabel: 'Surgical viva or anatomy question',
     studyPromptPlaceholder: 'Ask a surgical viva or anatomy question (e.g., borders of Hesselbach triangle, burn fluid resuscitation)...',
-    candidateAnswerPlaceholder: 'Optional: Enter your viva answer for rubric checking...',
+    candidateAnswerLabel: 'Your draft viva answer (optional self-check)',
+    candidateAnswerPlaceholder: 'Optional: write your own viva answer for deterministic anatomical & evidence rubric feedback...',
     askStudyBtn: 'Ask Study Assistant',
     noCreditUsedNotice: 'Safety redirect — 0 Study credits used',
     wardNotesTag: 'Dr. Momenul Ward Notes',
     textbookTag: 'Bailey & Love Textbook',
     adminConsoleTitle: 'Admin Entitlements & Voucher Console',
-    adminPrivacyNote: 'RBAC enforced: Admin manages plans and vouchers (all changes logged) with zero access to raw clinical transcripts.',
+    adminPrivacyNote: 'RBAC enforced: Admin manages plans and vouchers (audit-logged) with zero access to raw clinical transcripts.',
     devConsoleTitle: 'Developer Diagnostics Console',
     devPrivacyNote: 'RBAC enforced: Redacted infrastructure/schema counts only — zero user PII or billing records.',
+    colAccount: 'Account',
+    colPlan: 'Plan',
+    colUsage: 'Usage',
+    colActions: 'Actions',
+    addVoucherBtn: '+Voucher (+20)',
+    activateSubBtn: 'Activate Sub',
+    roleAccountTag: 'Staff Role',
+    schemaRevisionLabel: 'Schema Revision',
+    activeNhsCorpusLabel: 'Active NHS Corpus',
+    accountsLedgerLabel: 'Accounts / Ledger',
+    chunksUnit: 'chunks',
+    sourcesUnit: 'sources',
+    rubricLabel: 'Rubric Score',
+    anatomicalAccuracyLabel: 'Anatomical accuracy',
+    evidenceAdherenceLabel: 'Evidence adherence',
+    studyTopicsLabel: 'Suggested Study Topics',
+    retryBtn: 'Retry',
+    englishSourceNote: '',
+    outcomeDelivered: 'Grounded Study Synthesis',
+    outcomeReplay: 'Cached Replay (0 Credits)',
+    outcomeEmpty: 'No Matching Surgical Excerpt',
+    outcomeSafety: 'Clinical Safety Redirect',
+    emptyAccounts: 'No accounts registered yet.',
   },
   bn: {
-    badge: 'স্টাডি মোড ($০ এভিডেন্স-অনলি)',
+    badge: 'সার্জিক্যাল স্টাডি ও ভাইভা',
     healthAlwaysFreeBadge: 'স্বাস্থ্য তথ্য: সবার জন্য বিনামূল্যে',
-    title: 'মেডিসিন লার্নিং — ডা. মো. মোমেনুল ইসলাম সার্জিক্যাল ভাইভা',
-    subtitle: 'ভেরিফায়েড অ্যাকাউন্টে প্রথম ৫টি স্টাডি প্রশ্ন বিনামূল্যে; সাধারণ স্বাস্থ্য তথ্য সবার জন্য আজীবন বিনামূল্যে ও অ্যাকাউন্ট ছাড়াই সচল।',
+    title: 'সার্জিক্যাল ভাইভা ও ওয়ার্ড নোট অনুশীলন',
+    subtitle: 'একটি অ্যাকাউন্টে প্রথম ৫টি স্টাডি প্রশ্ন বিনামূল্যে; সাধারণ স্বাস্থ্য তথ্য সবার জন্য আজীবন বিনামূল্যে ও উন্মুক্ত।',
     backToHealth: 'স্বাস্থ্য তথ্য মোডে ফিরুন',
-    checkingSession: 'স্টাডি অ্যাকাউন্ট যাচাই হচ্ছে...',
-    tierBenefitsTitle: 'ব্যবহারকারী স্তর ও স্বচ্ছ উৎস',
-    benefit1: 'সাধারণ স্বাস্থ্য তথ্য সবার জন্য অ্যাকাউন্ট ছাড়াই সম্পূর্ণ বিনামূল্যে।',
-    benefit2: 'স্টাডি মোডে প্রতিটি অ্যাকাউন্টে ৭,৯৬২টি ওয়ার্ড নোট ও Bailey & Love অনুচ্ছেদে প্রথম ৫টি প্রশ্ন বিনামূল্যে।',
-    benefit3: 'বেডসাইড ওয়ার্ড নোট ও টেক্সটবুক আলাদাভাবে দেখানো হয়; জরুরি স্বাস্থ্য প্রশ্নে কোনো ক্রেডিট কাটা হয় না।',
+    checkingSession: 'অ্যাকাউন্ট সেশন যাচাই হচ্ছে...',
+    tierBenefitsTitle: 'দুইটি স্বচ্ছ মোড ও যাচাইকৃত উৎস',
+    benefit1: 'জরুরি ও সাধারণ এনএইচএস স্বাস্থ্য তথ্য সাইন ইন ছাড়াই সবার জন্য সম্পূর্ণ বিনামূল্যে।',
+    benefit2: 'সার্জিক্যাল স্টাডিতে ডা. মোমেনুলের ওয়ার্ড নোট ও Bailey & Love-এর ৭,৯৬২টি অনুচ্ছেদে প্রথম ৫টি প্রশ্ন বিনামূল্যে।',
+    benefit3: 'বেডসাইড ওয়ার্ড নোট ও টেক্সটবুক আলাদাভাবে প্রদর্শিত হয়; ব্যক্তিগত জরুরি প্রশ্নে কোনো ক্রেডিট কাটা হয় না।',
     signInTab: 'সাইন ইন',
     registerTab: 'ফ্রি অ্যাকাউন্ট (৫টি প্রশ্ন)',
-    emailPlaceholder: 'ইমেইল ঠিকানা',
-    passwordPlaceholder: 'পাসওয়ার্ড (কমপক্ষে ৮ অক্ষর)',
-    signInBtn: 'স্টাডি মোডে প্রবেশ করুন',
+    emailLabel: 'ইমেইল ঠিকানা',
+    passwordLabel: 'পাসওয়ার্ড',
+    emailPlaceholder: 'you@example.com',
+    passwordPlaceholder: 'কমপক্ষে ৮ অক্ষর',
+    signInBtn: 'সাইন ইন করুন',
     registerBtn: 'ফ্রি ৫টি স্টাডি ট্রায়াল শুরু করুন',
     signOut: 'লগ আউট',
     freeRemainingBadge: (rem, lim) => `বাকি ফ্রি প্রশ্ন: ${rem} / ${lim}`,
     subscribedBadge: (plan) => `${plan} সক্রিয়`,
     quotaReachedTitle: '৫টি ফ্রি স্টাডি প্রশ্ন শেষ — সাবস্ক্রিপশন বা ভাউচার প্রয়োজন',
-    quotaReachedBody: 'আপনার প্রথম ৫টি ফ্রি স্টাডি প্রশ্ন সম্পন্ন হয়েছে। ভাউচার বা সাবস্ক্রিপশন চালুর জন্য অ্যাডমিনের সাথে যোগাযোগ করুন। সাধারণ স্বাস্থ্য তথ্য মোড বিনামূল্যে ব্যবহার চালিয়ে যেতে পারবেন।',
+    quotaReachedBody: 'আপনার প্রথম ৫টি ফ্রি স্টাডি প্রশ্ন সম্পন্ন হয়েছে। ভাউচার বা সাবস্ক্রিপশনের জন্য অ্যাডমিনের সাথে যোগাযোগ করুন। সাধারণ স্বাস্থ্য তথ্য বিনামূল্যে ব্যবহার চালিয়ে যেতে পারবেন।',
+    studyPromptLabel: 'সার্জিক্যাল ভাইভা বা অ্যানাটমি প্রশ্ন',
     studyPromptPlaceholder: 'সার্জারি ভাইভা বা অ্যানাটমি বিষয়ক প্রশ্ন লিখুন (যেমন: borders of inguinal canal, acute burn management)...',
-    candidateAnswerPlaceholder: 'ঐচ্ছিক: মূল্যায়নের জন্য আপনার নিজের উত্তর লিখুন...',
+    candidateAnswerLabel: 'আপনার নিজের ভাইভা উত্তর (ঐচ্ছিক যাচাই)',
+    candidateAnswerPlaceholder: 'ঐচ্ছিক: অ্যানাটমি ও রেফারেন্স রুব্রিক যাচাইয়ের জন্য আপনার উত্তর লিখুন...',
     askStudyBtn: 'স্টাডি প্রশ্ন করুন',
     noCreditUsedNotice: 'নিরাপত্তা রিডাইরেক্ট — ক্রেডিট কাটা হয়নি',
     wardNotesTag: 'ডা. মোমেনুল ওয়ার্ড নোট',
@@ -524,5 +719,28 @@ export const STUDY_STRINGS: Record<UiLang, {
     adminPrivacyNote: 'RBAC সুরক্ষা: অ্যাডমিন কেবল প্ল্যান ও ভাউচার নিয়ন্ত্রণ করেন (প্রতিটি পরিবর্তন অডিট-লগড), কোনো রোগীর প্রশ্ন দেখতে পারেন না।',
     devConsoleTitle: 'ডেভেলপার ডায়াগনস্টিকস কনসোল',
     devPrivacyNote: 'RBAC সুরক্ষা: কেবল সিস্টেম ও স্কিমা পরিসংখ্যান দৃশ্যমান; কোনো ব্যবহারকারীর ব্যক্তিগত তথ্য নয়।',
+    colAccount: 'অ্যাকাউন্ট',
+    colPlan: 'প্ল্যান',
+    colUsage: 'ব্যবহার',
+    colActions: 'কার্যক্রম',
+    addVoucherBtn: '+ভাউচার (+২০)',
+    activateSubBtn: 'সাবস্ক্রিপশন চালু',
+    roleAccountTag: 'স্টাফ অ্যাকাউন্ট',
+    schemaRevisionLabel: 'স্কিমা সংস্করণ',
+    activeNhsCorpusLabel: 'সক্রিয় এনএইচএস কর্পাস',
+    accountsLedgerLabel: 'অ্যাকাউন্ট / লেজার',
+    chunksUnit: 'অনুচ্ছেদ',
+    sourcesUnit: 'উৎস',
+    rubricLabel: 'রুব্রিক স্কোর',
+    anatomicalAccuracyLabel: 'অ্যানাটমি নির্ভুলতা',
+    evidenceAdherenceLabel: 'তথ্যসূত্র অনুসরণ',
+    studyTopicsLabel: 'প্রস্তাবিত স্টাডি বিষয়',
+    retryBtn: 'আবার চেষ্টা',
+    englishSourceNote: 'মেডিকেল টেক্সটবুক ও ওয়ার্ড নোটের মূল উদ্ধৃতি নিরাপত্তার স্বার্থে ইংরেজি পাঠ্যক্রমে প্রদর্শিত হয়েছে।',
+    outcomeDelivered: 'তথ্য-ভিত্তিক স্টাডি উত্তর',
+    outcomeReplay: 'সংরক্ষিত উত্তর (০ ক্রেডিট)',
+    outcomeEmpty: 'প্রাসঙ্গিক স্টাডি অনুচ্ছেদ পাওয়া যায়নি',
+    outcomeSafety: 'নিরাপত্তা রিডাইরেক্ট',
+    emptyAccounts: 'এখনো কোনো অ্যাকাউন্ট নিবন্ধিত হয়নি।',
   },
 };

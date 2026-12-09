@@ -114,7 +114,24 @@ def get_auth_secret() -> str:
     return _resolve_and_validate_secret().decode("utf-8")
 
 def validate_startup_secrets() -> None:
-    """Fail if the configured authentication secret cannot be used."""
+    """Validate each signing key and enforce production role isolation."""
+    if is_production_environment():
+        names = ("VIVA_AUTH_SECRET", *_PRIVILEGED_SECRET_NAMES.values())
+        keys = []
+        for name in names:
+            raw = os.environ.get(name)
+            key = _validate_secret_str(raw, name)
+            normalized = raw.lower().replace("_", "-")
+            if (
+                len(raw) < 16 or len(set(raw)) == 1 or raw == _DEV_FALLBACK_AUTH_SECRET
+                or normalized.startswith(("change-me", "changeme", "replace-me", "placeholder", "dev-only"))
+            ):
+                raise RuntimeError(f"FATAL: {name} is weak or a placeholder (secret redacted).")
+            keys.append(key)
+        if len(set(keys)) != len(names):
+            raise RuntimeError("FATAL: VIVA_AUTH_SECRET, ADMIN_JWT_SECRET and DEV_JWT_SECRET must be distinct.")
+        return
+
     get_auth_secret()
     for name in _PRIVILEGED_SECRET_NAMES.values():
         if name in os.environ:

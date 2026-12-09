@@ -116,6 +116,8 @@ def _prod_env(pg_url: str, ca_crt: str) -> dict[str, str]:
     env["DB_SSL_ROOT_CERT"] = ca_crt
     env["CORS_ORIGINS"] = "https://drmomenul.vercel.app"
     env["VIVA_AUTH_SECRET"] = "test-viva-auth-secret-material-32bytes!"
+    env["ADMIN_JWT_SECRET"] = "test-admin-jwt-secret-material-32bytes!"
+    env["DEV_JWT_SECRET"] = "test-dev-jwt-secret-material-32bytes!"
     env["JWT_HMAC_SECRET"] = "test-jwt-hmac-secret-material-32bytes!!"
     env["PYTHONPATH"] = str(BACKEND_DIR)
     return env

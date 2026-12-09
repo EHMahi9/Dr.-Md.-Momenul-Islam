@@ -12,14 +12,22 @@ import { ChatMessageItem } from './components/ChatMessageItem';
 import { VoiceStudioModal } from './components/VoiceStudioModal';
 import { StudyWorkspace } from './components/StudyWorkspace';
 import { SystemSpecsModal } from './components/SystemSpecsModal';
-import { APP_STRINGS, UiLang } from './i18n';
+import { AccountModal } from './components/AccountModal';
+import { ACCOUNT_STRINGS, APP_STRINGS, UiLang } from './i18n';
 import { fetchHealth, sendChatMessage } from './services/api';
+import {
+  StudyApiError,
+  fetchStudyMe,
+  getStudyToken,
+  logoutStudyAccount,
+} from './services/studyApi';
 import { VoiceHealth, clearVoiceCache, fetchVoiceHealth, stopAllVoiceAudio } from './services/voiceClient';
 import {
   ConversationContextState,
   HealthResponse,
   Message,
   ProductMode,
+  StudyQuotaStatus,
   ThemeMode,
 } from './types';
 
@@ -82,9 +90,56 @@ export const App: React.FC = () => {
   const [voiceModalOpen, setVoiceModalOpen] = useState<boolean>(false);
   const [specsModalOpen, setSpecsModalOpen] = useState<boolean>(false);
 
+  // Global authentication state (Option B1: shared across Health Info and Surgical Study)
+  const [profile, setProfile] = useState<StudyQuotaStatus | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(() => Boolean(getStudyToken()));
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
+  const [studyPrefillPrompt, setStudyPrefillPrompt] = useState<string | null>(null);
+
   const uiLang: UiLang = responseLang === 'bn' ? 'bn' : 'en';
   const appStr = APP_STRINGS[uiLang];
+  const accStr = ACCOUNT_STRINGS[uiLang];
   const landingExamples = uiLang === 'bn' ? LANDING_EXAMPLES_BN : LANDING_EXAMPLES_EN;
+
+  const loadSession = useCallback(() => {
+    if (!getStudyToken()) {
+      setProfile(null);
+      setSessionError(null);
+      setAuthLoading(false);
+      return;
+    }
+    setAuthLoading(true);
+    setSessionError(null);
+    fetchStudyMe()
+      .then((me) => {
+        setProfile(me);
+        setSessionError(null);
+      })
+      .catch((err) => {
+        if (err instanceof StudyApiError && err.status === 401) {
+          setProfile(null);
+          setSessionError(null);
+        } else {
+          setSessionError(accStr.sessionLoadError);
+        }
+      })
+      .finally(() => {
+        setAuthLoading(false);
+      });
+  }, [accStr.sessionLoadError]);
+
+  useEffect(() => {
+    loadSession();
+  }, [loadSession]);
+
+  const handleGlobalLogout = async () => {
+    const res = await logoutStudyAccount();
+    setProfile(null);
+    setSessionError(null);
+    setAuthNotice(res.revokedRemotely ? null : accStr.logoutPartialWarn);
+  };
 
   useEffect(() => {
     document.documentElement.lang = uiLang;
@@ -200,7 +255,8 @@ export const App: React.FC = () => {
         : currentContextState;
 
     setError(null);
-    const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const timeLocale = uiLang === 'bn' ? 'bn-BD' : 'en-US';
+    const now = new Date().toLocaleTimeString(timeLocale, { hour: '2-digit', minute: '2-digit' });
 
     if (appendUserMessage) {
       const userMsg: Message = {
@@ -236,7 +292,7 @@ export const App: React.FC = () => {
         id: `assistant-${Date.now()}`,
         sender: 'assistant',
         text: response.synthetic_answer,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        timestamp: new Date().toLocaleTimeString(timeLocale, { hour: '2-digit', minute: '2-digit' }),
         responseLanguage: response.response_language || response.query_understanding?.resolved_response_language,
         outcomeState: response.outcome_state,
         confidenceAssessment: response.confidence_assessment,
@@ -301,7 +357,8 @@ export const App: React.FC = () => {
     }
     handleResetConversation();
     setProductMode('health');
-    handleSendMessage(item.query, responseLang, true, { forceFreshContext: true });
+    const qText = uiLang === 'bn' ? item.queryBn : item.queryEn;
+    handleSendMessage(qText, responseLang, true, { forceFreshContext: true });
   };
 
   const handleRetryError = () => {
@@ -328,6 +385,10 @@ export const App: React.FC = () => {
         onSelectMode={(mode) => setProductMode(mode)}
         onNewQuestion={handleResetConversation}
         onTriggerScenario={handleTriggerScenario}
+        onSelectStudyTopic={(promptText) => {
+          setProductMode('viva');
+          setStudyPrefillPrompt(promptText);
+        }}
         recentPrompts={recentPrompts}
         onReplayPrompt={(q) => {
           handleResetConversation();
@@ -336,9 +397,11 @@ export const App: React.FC = () => {
         backendHealthy={Boolean(health)}
         voiceOnline={Boolean(voiceHealth)}
         theme={theme}
+        profile={profile}
         onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
         onOpenSpecs={() => setSpecsModalOpen(true)}
         onOpenVoiceStudio={() => setVoiceModalOpen(true)}
+        onOpenAccountModal={() => setAuthModalOpen(true)}
       />
 
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
@@ -349,16 +412,35 @@ export const App: React.FC = () => {
           hasMessages={messages.length > 0}
           uiLang={uiLang}
           responseLang={responseLang}
+          profile={profile}
           onResponseLangChange={setResponseLang}
           onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
           onNewQuestion={handleResetConversation}
           onOpenSpecs={() => setSpecsModalOpen(true)}
           onOpenVoiceStudio={() => setVoiceModalOpen(true)}
+          onOpenAccountModal={() => setAuthModalOpen(true)}
         />
 
         <div ref={scrollContainerRef} className="flex-1 overflow-y-auto">
-          <main className="max-w-3xl w-full mx-auto px-4 sm:px-6 py-6 min-h-full flex flex-col">
-            {error && (
+          <main
+            className={`${
+              productMode === 'viva' ? 'max-w-5xl' : 'max-w-3xl'
+            } w-full mx-auto px-4 sm:px-6 py-6 min-h-full flex flex-col`}
+          >
+            {authNotice && (
+              <div className="mb-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 p-3 rounded-xl flex items-center justify-between gap-3 text-xs">
+                <span>{authNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setAuthNotice(null)}
+                  className="font-semibold underline cursor-pointer"
+                >
+                  {accStr.closeModal}
+                </button>
+              </div>
+            )}
+
+            {productMode === 'health' && error && (
               <div className="mb-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 p-3.5 rounded-xl flex items-center justify-between gap-3 text-xs">
                 <div className="flex items-start gap-2.5">
                   <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 flex-shrink-0 mt-0.5" />
@@ -379,7 +461,22 @@ export const App: React.FC = () => {
             )}
 
             {productMode === 'viva' ? (
-              <StudyWorkspace uiLang={uiLang} onSwitchToHealth={() => setProductMode('health')} />
+              <StudyWorkspace
+                uiLang={uiLang}
+                profile={profile}
+                authLoading={authLoading}
+                sessionError={sessionError}
+                onRetrySession={loadSession}
+                onAuthSuccess={(p) => {
+                  setProfile(p);
+                  setSessionError(null);
+                  setAuthNotice(null);
+                }}
+                onProfileUpdate={setProfile}
+                onOpenAccountModal={() => setAuthModalOpen(true)}
+                prefillPrompt={studyPrefillPrompt}
+                onClearPrefill={() => setStudyPrefillPrompt(null)}
+              />
             ) : messages.length === 0 ? (
               <div className="my-auto py-8 text-center space-y-6">
                 <div className="inline-flex items-center gap-1.5 bg-teal-50 dark:bg-teal-950/50 border border-teal-200/80 dark:border-teal-800 text-teal-800 dark:text-teal-300 px-3 py-1 rounded-full text-xs font-medium">
@@ -441,26 +538,43 @@ export const App: React.FC = () => {
           </main>
         </div>
 
-        <ChatInput
-          onSendMessage={(text, lang) => handleSendMessage(text, lang)}
-          isLoading={isLoading}
-          uiLang={uiLang}
-          responseLang={responseLang}
-          voiceEnabled={voiceEnabled}
-          onToggleVoiceEnabled={() => setVoiceEnabled((prev) => !prev)}
-        />
+        {productMode === 'health' && (
+          <ChatInput
+            onSendMessage={(text, lang) => handleSendMessage(text, lang)}
+            isLoading={isLoading}
+            uiLang={uiLang}
+            responseLang={responseLang}
+            voiceEnabled={voiceEnabled}
+            onToggleVoiceEnabled={() => setVoiceEnabled((prev) => !prev)}
+          />
+        )}
       </div>
 
-      <VoiceStudioModal
-        isOpen={voiceModalOpen}
-        onClose={() => setVoiceModalOpen(false)}
-        voiceHealth={voiceHealth}
-        voiceOnline={Boolean(voiceHealth)}
+      <AccountModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
         uiLang={uiLang}
-        onVoiceTranscriptSubmit={(transcript) =>
-          handleSendMessage(transcript, responseLang, true, { forceFreshContext: true })
-        }
+        profile={profile}
+        onAuthSuccess={(p) => {
+          setProfile(p);
+          setSessionError(null);
+          setAuthNotice(null);
+        }}
+        onLogout={handleGlobalLogout}
       />
+
+      {productMode === 'health' && (
+        <VoiceStudioModal
+          isOpen={voiceModalOpen}
+          onClose={() => setVoiceModalOpen(false)}
+          voiceHealth={voiceHealth}
+          voiceOnline={Boolean(voiceHealth)}
+          uiLang={uiLang}
+          onVoiceTranscriptSubmit={(transcript) =>
+            handleSendMessage(transcript, responseLang, true, { forceFreshContext: true })
+          }
+        />
+      )}
 
       <SystemSpecsModal
         isOpen={specsModalOpen}

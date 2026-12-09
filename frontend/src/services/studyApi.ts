@@ -19,6 +19,15 @@ export class QuotaExceededError extends Error {
   }
 }
 
+export class StudyApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'StudyApiError';
+    this.status = status;
+  }
+}
+
 export function getStudyToken(): string | null {
   try {
     return window.sessionStorage.getItem(TOKEN_KEY) || memoryToken;
@@ -72,7 +81,7 @@ async function studyFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     if (res.status === 401) {
       setStudyToken(null);
     }
-    throw new Error(msg);
+    throw new StudyApiError(msg, res.status);
   }
 
   return body as T;
@@ -102,14 +111,36 @@ export async function loginStudyAccount(
   return data;
 }
 
-export async function logoutStudyAccount(): Promise<void> {
+export async function logoutStudyAccount(): Promise<{ revokedRemotely: boolean }> {
+  let revokedRemotely = true;
   try {
     if (getStudyToken()) {
       await studyFetch('/auth/logout', { method: 'POST' });
     }
+  } catch {
+    revokedRemotely = false;
   } finally {
     setStudyToken(null);
   }
+  return { revokedRemotely };
+}
+
+export async function changeStudyPassword(
+  currentPassword: string,
+  newPassword: string,
+): Promise<{ access_token: string; profile: StudyQuotaStatus }> {
+  const data = await studyFetch<{ access_token: string; profile: StudyQuotaStatus }>(
+    '/auth/change-password',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
+    },
+  );
+  setStudyToken(data.access_token);
+  return data;
 }
 
 export async function fetchStudyMe(): Promise<StudyQuotaStatus> {

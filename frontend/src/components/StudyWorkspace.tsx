@@ -1,14 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Activity,
   AlertCircle,
   BookOpen,
   CheckCircle2,
   CreditCard,
+  Eye,
+  EyeOff,
   Loader2,
-  LogOut,
+  RefreshCw,
   Shield,
   ShieldCheck,
+  Sparkles,
   Terminal,
   UserCheck,
 } from 'lucide-react';
@@ -23,28 +25,52 @@ import {
   askStudyQuestion,
   fetchAdminAccounts,
   fetchDevDiagnostics,
-  fetchStudyMe,
-  getStudyToken,
   grantAdminEntitlement,
   loginStudyAccount,
-  logoutStudyAccount,
   registerStudyAccount,
 } from '../services/studyApi';
-import { STUDY_STRINGS, UiLang } from '../i18n';
+import {
+  ACCOUNT_STRINGS,
+  STUDY_QUICK_TOPICS,
+  STUDY_STRINGS,
+  UiLang,
+} from '../i18n';
 
 interface StudyWorkspaceProps {
   uiLang: UiLang;
-  onSwitchToHealth: () => void;
+  profile: StudyQuotaStatus | null;
+  authLoading: boolean;
+  sessionError: string | null;
+  onRetrySession: () => void;
+  onAuthSuccess: (profile: StudyQuotaStatus) => void;
+  onProfileUpdate: (profile: StudyQuotaStatus) => void;
+  onOpenAccountModal: () => void;
+  prefillPrompt?: string | null;
+  onClearPrefill?: () => void;
 }
 
-export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({ uiLang, onSwitchToHealth }) => {
+export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
+  uiLang,
+  profile,
+  authLoading,
+  sessionError,
+  onRetrySession,
+  onAuthSuccess,
+  onProfileUpdate,
+  onOpenAccountModal,
+  prefillPrompt,
+  onClearPrefill,
+}) => {
   const s = STUDY_STRINGS[uiLang];
+  const a = ACCOUNT_STRINGS[uiLang];
+  const locale = uiLang === 'bn' ? 'bn-BD' : 'en-US';
+  const fmtNum = (n: number) => new Intl.NumberFormat(locale).format(n);
 
-  const [profile, setProfile] = useState<StudyQuotaStatus | null>(null);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [authLoading, setAuthLoading] = useState(Boolean(getStudyToken()));
+  const [showPass, setShowPass] = useState(false);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   // Study Q&A state
@@ -64,70 +90,52 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({ uiLang, onSwitch
   const [devDiag, setDevDiag] = useState<DevDiagnostics | null>(null);
 
   useEffect(() => {
-    if (!getStudyToken()) {
-      setAuthLoading(false);
-      return;
+    if (prefillPrompt) {
+      setPrompt(prefillPrompt);
+      onClearPrefill?.();
     }
-    let mounted = true;
-    fetchStudyMe()
-      .then((me) => {
-        if (mounted) setProfile(me);
-      })
-      .catch(() => {
-        if (mounted) setProfile(null);
-      })
-      .finally(() => {
-        if (mounted) setAuthLoading(false);
-      });
-    return () => {
-      mounted = false;
-    };
-  }, []);
+  }, [prefillPrompt, onClearPrefill]);
 
   useEffect(() => {
-    if (!profile) return;
+    if (!profile) {
+      setTurnResult(null);
+      setAccounts([]);
+      setDevDiag(null);
+      setQuotaBlocked(false);
+      return;
+    }
+    setQuotaBlocked(
+      profile.role === 'learner' &&
+        !profile.has_active_subscription &&
+        profile.remaining_free_turns <= 0,
+    );
     if (profile.role === 'admin') {
       fetchAdminAccounts()
         .then((res) => setAccounts(res.accounts))
-        .catch((err) => setStudyError(err instanceof Error ? err.message : 'Failed to load accounts'));
+        .catch((err) => setStudyError(err instanceof Error ? err.message : a.sessionLoadError));
     } else if (profile.role === 'developer') {
       fetchDevDiagnostics()
         .then((d) => setDevDiag(d))
-        .catch((err) => setStudyError(err instanceof Error ? err.message : 'Failed to load diagnostics'));
+        .catch((err) => setStudyError(err instanceof Error ? err.message : a.sessionLoadError));
     }
-  }, [profile]);
+  }, [profile, a.sessionLoadError]);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-    setAuthLoading(true);
+    setAuthSubmitting(true);
     try {
       const res =
         authMode === 'register'
           ? await registerStudyAccount(email.trim(), password)
           : await loginStudyAccount(email.trim(), password);
-      setProfile(res.profile);
-      setQuotaBlocked(
-        res.profile.role === 'learner' &&
-          !res.profile.has_active_subscription &&
-          res.profile.remaining_free_turns <= 0,
-      );
+      onAuthSuccess(res.profile);
       setPassword('');
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Authentication failed.');
+      setAuthError(err instanceof Error ? err.message : a.sessionLoadError);
     } finally {
-      setAuthLoading(false);
+      setAuthSubmitting(false);
     }
-  };
-
-  const handleLogout = async () => {
-    await logoutStudyAccount();
-    setProfile(null);
-    setTurnResult(null);
-    setAccounts([]);
-    setDevDiag(null);
-    setQuotaBlocked(false);
-    setStudyError(null);
   };
 
   const handleStudyAsk = async (e: React.FormEvent) => {
@@ -139,13 +147,13 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({ uiLang, onSwitch
     try {
       const res = await askStudyQuestion(prompt.trim(), candidateAnswer);
       setTurnResult(res);
-      setProfile(res.quota);
+      onProfileUpdate(res.quota);
     } catch (err) {
       if (err instanceof QuotaExceededError) {
         setQuotaBlocked(true);
-        if (err.quota) setProfile(err.quota);
+        if (err.quota) onProfileUpdate(err.quota);
       } else {
-        setStudyError(err instanceof Error ? err.message : 'Study query failed.');
+        setStudyError(err instanceof Error ? err.message : a.sessionLoadError);
       }
     } finally {
       setAsking(false);
@@ -168,84 +176,118 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({ uiLang, onSwitch
         free_turns_limit: limit,
       });
       setAccounts((prev) =>
-        prev.map((a) => (a.account_id === accountId ? { ...a, ...updated } : a)),
+        prev.map((item) => (item.account_id === accountId ? { ...item, ...updated } : item)),
       );
-      setAdminNote(`${updated.email} -> ${planCode}`);
+      setAdminNote(`${updated.email} -> ${a.planLabels[planCode] || planCode}`);
     } catch (err) {
-      setStudyError(err instanceof Error ? err.message : 'Entitlement update failed.');
+      setStudyError(err instanceof Error ? err.message : a.sessionLoadError);
     } finally {
       setGrantLoadingId(null);
     }
   };
 
+  const outcomeLabel = (status: string) => {
+    if (status === 'STUDY_EVIDENCE_DELIVERED') return s.outcomeDelivered;
+    if (status === 'STUDY_EVIDENCE_REPLAY') return s.outcomeReplay;
+    if (status === 'NO_SURGICAL_EVIDENCE') return s.outcomeEmpty;
+    if (status === 'SAFETY_REDIRECTED_NO_CREDIT') return s.outcomeSafety;
+    return status;
+  };
+
   return (
-    <div className="my-auto max-w-3xl mx-auto rounded-2xl bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-900 p-5 sm:p-6 shadow-sm space-y-5">
-      {/* Header Tier Summary */}
-      <div className="flex items-start justify-between gap-3 flex-wrap border-b border-stone-100 dark:border-slate-800 pb-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
-              <BookOpen className="w-3.5 h-3.5" />
-              {s.badge}
-            </span>
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-              <ShieldCheck className="w-3 h-3" />
-              {s.healthAlwaysFreeBadge}
-            </span>
-          </div>
-          <h2 className="text-lg sm:text-xl font-bold text-stone-900 dark:text-slate-100">{s.title}</h2>
-          <p className="text-xs sm:text-sm text-stone-600 dark:text-slate-300">{s.subtitle}</p>
+    <div className="w-full space-y-5">
+      {/* Studio Banner */}
+      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-800 p-5 sm:p-6 shadow-sm space-y-3">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-indigo-50 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-200 border border-indigo-200 dark:border-indigo-800">
+            <BookOpen className="w-3.5 h-3.5" />
+            {s.badge}
+          </span>
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800">
+            <ShieldCheck className="w-3.5 h-3.5" />
+            {s.healthAlwaysFreeBadge}
+          </span>
         </div>
 
-        <button
-          type="button"
-          onClick={onSwitchToHealth}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold transition-colors"
-        >
-          <Activity className="w-3.5 h-3.5" />
-          <span>{s.backToHealth}</span>
-        </button>
+        <div className="space-y-1.5">
+          <h2
+            className={`text-xl sm:text-2xl font-bold text-stone-900 dark:text-slate-100 ${
+              uiLang === 'bn' ? 'leading-snug' : 'tracking-tight'
+            }`}
+          >
+            {s.title}
+          </h2>
+          <p className="text-sm text-stone-600 dark:text-slate-300 leading-relaxed max-w-3xl">
+            {s.subtitle}
+          </p>
+        </div>
       </div>
 
-      {/* Loading */}
+      {/* Transient session check error */}
+      {sessionError && (
+        <div
+          role="alert"
+          className="rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 p-4 flex items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 flex-shrink-0" />
+            <span>{sessionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onRetrySession}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 font-semibold cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>{s.retryBtn}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Main Studio Body */}
       {authLoading ? (
-        <div className="py-8 flex items-center justify-center gap-2 text-xs text-stone-500 dark:text-slate-400">
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-800 py-12 flex items-center justify-center gap-2 text-sm text-stone-600 dark:text-slate-300">
           <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
           <span>{s.checkingSession}</span>
         </div>
       ) : !profile ? (
-        /* Signed-Out Auth Card */
-        <div className="grid md:grid-cols-5 gap-5 items-start">
-          <div className="md:col-span-2 space-y-3 bg-stone-50 dark:bg-slate-950/70 p-4 rounded-xl border border-stone-200 dark:border-slate-800 text-xs">
-            <h3 className="font-semibold text-stone-900 dark:text-slate-100">{s.tierBenefitsTitle}</h3>
-            <ul className="space-y-2 text-stone-600 dark:text-slate-300 leading-relaxed">
-              <li className="flex items-start gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 mt-0.5 flex-shrink-0" />
+        /* Signed-Out Clinical Study Onboarding Grid */
+        <div className="grid lg:grid-cols-12 gap-5 items-start">
+          <div className="lg:col-span-5 rounded-2xl bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-800 p-5 space-y-3.5 shadow-sm">
+            <h3 className="text-sm font-bold text-stone-900 dark:text-slate-100">
+              {s.tierBenefitsTitle}
+            </h3>
+            <ul className="space-y-3 text-xs sm:text-sm text-stone-700 dark:text-slate-300 leading-relaxed">
+              <li className="flex items-start gap-2.5">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 mt-0.5 flex-shrink-0" />
                 <span>{s.benefit1}</span>
               </li>
-              <li className="flex items-start gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 mt-0.5 flex-shrink-0" />
+              <li className="flex items-start gap-2.5">
+                <CheckCircle2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400 mt-0.5 flex-shrink-0" />
                 <span>{s.benefit2}</span>
               </li>
-              <li className="flex items-start gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-teal-600 mt-0.5 flex-shrink-0" />
+              <li className="flex items-start gap-2.5">
+                <CheckCircle2 className="w-4 h-4 text-teal-600 dark:text-teal-400 mt-0.5 flex-shrink-0" />
                 <span>{s.benefit3}</span>
               </li>
             </ul>
           </div>
 
-          <form onSubmit={handleAuthSubmit} className="md:col-span-3 space-y-3">
-            <div className="inline-flex p-0.5 rounded-lg bg-stone-100 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 text-xs">
+          <form
+            onSubmit={handleAuthSubmit}
+            className="lg:col-span-7 rounded-2xl bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-800 p-5 sm:p-6 space-y-4 shadow-sm"
+          >
+            <div className="inline-flex p-1 rounded-xl bg-stone-100 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 text-xs">
               <button
                 type="button"
                 onClick={() => {
                   setAuthMode('login');
                   setAuthError(null);
                 }}
-                className={`px-3 py-1 rounded-md font-semibold transition-colors ${
+                className={`px-3.5 py-1.5 rounded-lg font-semibold transition-colors cursor-pointer ${
                   authMode === 'login'
                     ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-sm'
-                    : 'text-stone-500 dark:text-slate-400'
+                    : 'text-stone-600 dark:text-slate-300'
                 }`}
               >
                 {s.signInTab}
@@ -256,10 +298,10 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({ uiLang, onSwitch
                   setAuthMode('register');
                   setAuthError(null);
                 }}
-                className={`px-3 py-1 rounded-md font-semibold transition-colors ${
+                className={`px-3.5 py-1.5 rounded-lg font-semibold transition-colors cursor-pointer ${
                   authMode === 'register'
                     ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-sm'
-                    : 'text-stone-500 dark:text-slate-400'
+                    : 'text-stone-600 dark:text-slate-300'
                 }`}
               >
                 {s.registerTab}
@@ -267,132 +309,191 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({ uiLang, onSwitch
             </div>
 
             {authError && (
-              <div role="alert" className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-800 dark:text-rose-200 flex items-center gap-1.5">
-                <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
+              <div
+                role="alert"
+                className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200 flex items-center gap-2"
+              >
+                <AlertCircle className="w-4 h-4 flex-shrink-0" />
                 <span>{authError}</span>
               </div>
             )}
 
-            <div className="space-y-2">
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder={s.emailPlaceholder}
-                className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-stone-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
-              />
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={s.passwordPlaceholder}
-                className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-stone-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
-              />
+            <div className="space-y-3">
+              <div className="space-y-1">
+                <label
+                  htmlFor="study-auth-email"
+                  className="block text-xs font-medium text-stone-700 dark:text-slate-300"
+                >
+                  {s.emailLabel}
+                </label>
+                <input
+                  id="study-auth-email"
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder={s.emailPlaceholder}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 dark:border-slate-600 bg-white dark:bg-slate-950 text-sm text-stone-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="study-auth-password"
+                  className="block text-xs font-medium text-stone-700 dark:text-slate-300"
+                >
+                  {s.passwordLabel}
+                </label>
+                <div className="relative">
+                  <input
+                    id="study-auth-password"
+                    type={showPass ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder={s.passwordPlaceholder}
+                    className="w-full px-3.5 py-2.5 pr-10 rounded-xl border border-stone-300 dark:border-slate-600 bg-white dark:bg-slate-950 text-sm text-stone-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPass((p) => !p)}
+                    aria-label={showPass ? a.hidePassword : a.showPassword}
+                    className="absolute inset-y-0 right-2.5 flex items-center text-stone-500 hover:text-stone-800 dark:text-slate-400 dark:hover:text-white"
+                  >
+                    {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
             </div>
 
             <button
               type="submit"
-              disabled={authLoading}
-              className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors"
+              disabled={authSubmitting}
+              className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
-              {authMode === 'register' ? s.registerBtn : s.signInBtn}
+              {authSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+              <span>{authMode === 'register' ? s.registerBtn : s.signInBtn}</span>
             </button>
           </form>
         </div>
       ) : (
-        /* Signed-In Role Dashboard */
-        <div className="space-y-4">
-          <div className="flex items-center justify-between gap-2 flex-wrap bg-stone-50 dark:bg-slate-950/70 px-3.5 py-2.5 rounded-xl border border-stone-200 dark:border-slate-800 text-xs">
-            <div className="flex items-center gap-2 flex-wrap">
-              <UserCheck className="w-4 h-4 text-indigo-600" />
+        /* Signed-In Workspace */
+        <div className="space-y-5">
+          {/* Compact Role & Quota Status Bar */}
+          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-800 px-4 py-3 flex items-center justify-between gap-3 flex-wrap shadow-sm">
+            <div className="flex items-center gap-2.5 flex-wrap text-xs sm:text-sm">
+              <UserCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
               <span className="font-semibold text-stone-900 dark:text-slate-100">{profile.email}</span>
-              <span className="px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-800 dark:text-indigo-200 font-mono text-[10.5px] uppercase">
-                {profile.role}
+              <span className="px-2.5 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-800 dark:text-indigo-200 text-xs font-semibold">
+                {a.roleLabels[profile.role]}
               </span>
               {profile.role === 'learner' && (
-                <span className="px-2 py-0.5 rounded-full bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-200 border border-teal-200 dark:border-teal-800 font-semibold">
+                <span className="px-2.5 py-0.5 rounded-full bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-200 border border-teal-200 dark:border-teal-800 text-xs font-semibold">
                   {profile.has_active_subscription
-                    ? s.subscribedBadge(profile.plan_code)
+                    ? s.subscribedBadge(a.planLabels[profile.plan_code] || profile.plan_code)
                     : s.freeRemainingBadge(profile.remaining_free_turns, profile.free_turns_limit)}
                 </span>
               )}
             </div>
+
             <button
               type="button"
-              onClick={handleLogout}
-              className="inline-flex items-center gap-1 text-stone-500 hover:text-rose-600 dark:text-slate-400 font-medium"
+              onClick={onOpenAccountModal}
+              className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:underline cursor-pointer"
             >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>{s.signOut}</span>
+              {a.accountDetails}
             </button>
           </div>
 
           {studyError && (
-            <div role="alert" className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-800 dark:text-rose-200">
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs sm:text-sm text-rose-800 dark:text-rose-200"
+            >
               {studyError}
             </div>
           )}
 
           {/* ADMIN ROLE VIEW */}
           {profile.role === 'admin' && (
-            <div className="space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-sm font-bold text-stone-900 dark:text-slate-100 flex items-center gap-1.5">
-                  <Shield className="w-4 h-4 text-indigo-600" />
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-800 p-5 space-y-4 shadow-sm">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h3 className="text-sm sm:text-base font-bold text-stone-900 dark:text-slate-100 flex items-center gap-2">
+                  <Shield className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                   <span>{s.adminConsoleTitle}</span>
                 </h3>
                 {adminNote && (
-                  <span className="text-xs text-emerald-700 dark:text-emerald-300 font-medium">{adminNote}</span>
+                  <span className="text-xs text-emerald-700 dark:text-emerald-300 font-semibold">
+                    {adminNote}
+                  </span>
                 )}
               </div>
-              <p className="text-xs text-stone-500 dark:text-slate-400">{s.adminPrivacyNote}</p>
+              <p className="text-xs sm:text-sm text-stone-600 dark:text-slate-300">
+                {s.adminPrivacyNote}
+              </p>
+
               <div className="overflow-x-auto border border-stone-200 dark:border-slate-800 rounded-xl">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-stone-50 dark:bg-slate-950 text-stone-500 dark:text-slate-400">
+                <table className="w-full text-left text-xs sm:text-sm">
+                  <thead className="bg-stone-50 dark:bg-slate-950 text-stone-600 dark:text-slate-300">
                     <tr>
-                      <th className="p-2.5">Account</th>
-                      <th className="p-2.5">Plan</th>
-                      <th className="p-2.5">Usage</th>
-                      <th className="p-2.5">Actions</th>
+                      <th className="p-3 font-semibold">{s.colAccount}</th>
+                      <th className="p-3 font-semibold">{s.colPlan}</th>
+                      <th className="p-3 font-semibold">{s.colUsage}</th>
+                      <th className="p-3 font-semibold">{s.colActions}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-100 dark:divide-slate-800">
-                    {accounts.map((acc) => (
-                      <tr key={acc.account_id}>
-                        <td className="p-2.5 font-medium text-stone-800 dark:text-slate-200">
-                          {acc.email} <span className="text-[10px] text-stone-400">({acc.role})</span>
-                        </td>
-                        <td className="p-2.5 font-mono">{acc.plan_code}</td>
-                        <td className="p-2.5">{acc.free_turns_used}/{acc.free_turns_limit}</td>
-                        <td className="p-2.5 flex items-center gap-1.5 flex-wrap">
-                          {acc.role === 'learner' ? (
-                            <>
-                              <button
-                                type="button"
-                                disabled={grantLoadingId === acc.account_id}
-                                onClick={() => handleGrant(acc.account_id, 'VOUCHER', acc.free_turns_limit + 20)}
-                                className="px-2 py-1 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-200 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100"
-                              >
-                                +Voucher (+20)
-                              </button>
-                              <button
-                                type="button"
-                                disabled={grantLoadingId === acc.account_id}
-                                onClick={() => handleGrant(acc.account_id, 'SUBSCRIBER', acc.free_turns_limit)}
-                                className="px-2 py-1 rounded bg-emerald-50 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100"
-                              >
-                                Activate Sub
-                              </button>
-                            </>
-                          ) : (
-                            <span className="text-[11px] text-stone-400">Role account</span>
-                          )}
+                    {accounts.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="p-4 text-center text-stone-500 dark:text-slate-400">
+                          {s.emptyAccounts}
                         </td>
                       </tr>
-                    ))}
+                    ) : (
+                      accounts.map((acc) => (
+                        <tr key={acc.account_id}>
+                          <td className="p-3 font-medium text-stone-900 dark:text-slate-100">
+                            {acc.email}{' '}
+                            <span className="text-[11px] text-stone-500 dark:text-slate-400">
+                              ({a.roleLabels[acc.role]})
+                            </span>
+                          </td>
+                          <td className="p-3 text-stone-700 dark:text-slate-300">
+                            {a.planLabels[acc.plan_code] || acc.plan_code}
+                          </td>
+                          <td className="p-3 font-mono text-stone-700 dark:text-slate-300">
+                            {fmtNum(acc.free_turns_used)} / {fmtNum(acc.free_turns_limit)}
+                          </td>
+                          <td className="p-3 flex items-center gap-2 flex-wrap">
+                            {acc.role === 'learner' ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={grantLoadingId === acc.account_id}
+                                  onClick={() => handleGrant(acc.account_id, 'VOUCHER', acc.free_turns_limit + 20)}
+                                  className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-50 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-200 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 dark:hover:bg-indigo-900 transition-colors cursor-pointer"
+                                >
+                                  {s.addVoucherBtn}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={grantLoadingId === acc.account_id}
+                                  onClick={() => handleGrant(acc.account_id, 'SUBSCRIBER', acc.free_turns_limit)}
+                                  className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900 transition-colors cursor-pointer"
+                                >
+                                  {s.activateSubBtn}
+                                </button>
+                              </>
+                            ) : (
+                              <span className="text-xs text-stone-500 dark:text-slate-400">
+                                {s.roleAccountTag}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -401,28 +502,32 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({ uiLang, onSwitch
 
           {/* DEVELOPER ROLE VIEW */}
           {profile.role === 'developer' && (
-            <div className="space-y-3">
-              <h3 className="text-sm font-bold text-stone-900 dark:text-slate-100 flex items-center gap-1.5">
-                <Terminal className="w-4 h-4 text-teal-600" />
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-800 p-5 space-y-4 shadow-sm">
+              <h3 className="text-sm sm:text-base font-bold text-stone-900 dark:text-slate-100 flex items-center gap-2">
+                <Terminal className="w-4 h-4 text-teal-600 dark:text-teal-400" />
                 <span>{s.devConsoleTitle}</span>
               </h3>
-              <p className="text-xs text-stone-500 dark:text-slate-400">{s.devPrivacyNote}</p>
+              <p className="text-xs sm:text-sm text-stone-600 dark:text-slate-300">
+                {s.devPrivacyNote}
+              </p>
               {devDiag && (
-                <div className="grid sm:grid-cols-3 gap-2.5 text-xs">
-                  <div className="p-3 rounded-xl bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800">
-                    <div className="text-stone-400">Schema Revision</div>
-                    <div className="font-mono font-semibold text-stone-900 dark:text-slate-100">{devDiag.schema_revision}</div>
-                  </div>
-                  <div className="p-3 rounded-xl bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800">
-                    <div className="text-stone-400">Active NHS Corpus</div>
-                    <div className="font-mono font-semibold text-stone-900 dark:text-slate-100">
-                      {devDiag.retrieval.chunk_count} chunks ({devDiag.retrieval.source_count} sources)
+                <div className="grid sm:grid-cols-3 gap-3 text-xs sm:text-sm">
+                  <div className="p-3.5 rounded-xl bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 space-y-1">
+                    <div className="text-stone-600 dark:text-slate-400 text-xs">{s.schemaRevisionLabel}</div>
+                    <div className="font-mono font-semibold text-stone-900 dark:text-slate-100 break-all">
+                      {devDiag.schema_revision}
                     </div>
                   </div>
-                  <div className="p-3 rounded-xl bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800">
-                    <div className="text-stone-400">Accounts / Ledger</div>
+                  <div className="p-3.5 rounded-xl bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 space-y-1">
+                    <div className="text-stone-600 dark:text-slate-400 text-xs">{s.activeNhsCorpusLabel}</div>
                     <div className="font-mono font-semibold text-stone-900 dark:text-slate-100">
-                      {devDiag.table_counts.accounts ?? 0} / {devDiag.table_counts.study_usage_ledger ?? 0}
+                      {fmtNum(devDiag.retrieval.chunk_count)} {s.chunksUnit} ({fmtNum(devDiag.retrieval.source_count)} {s.sourcesUnit})
+                    </div>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 space-y-1">
+                    <div className="text-stone-600 dark:text-slate-400 text-xs">{s.accountsLedgerLabel}</div>
+                    <div className="font-mono font-semibold text-stone-900 dark:text-slate-100">
+                      {fmtNum(devDiag.table_counts.accounts ?? 0)} / {fmtNum(devDiag.table_counts.study_usage_ledger ?? 0)}
                     </div>
                   </div>
                 </div>
@@ -432,76 +537,142 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({ uiLang, onSwitch
 
           {/* STUDY LEARNER VIEW */}
           {profile.role === 'learner' && (
-            <div className="space-y-4">
+            <div className="space-y-5">
               {quotaBlocked && (
-                <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900 dark:text-amber-200">
+                <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-1.5">
+                  <div className="flex items-center gap-2 text-sm font-bold text-amber-900 dark:text-amber-200">
                     <CreditCard className="w-4 h-4" />
                     <span>{s.quotaReachedTitle}</span>
                   </div>
-                  <p className="text-xs text-amber-900/90 dark:text-amber-200/90 leading-relaxed">{s.quotaReachedBody}</p>
+                  <p className="text-xs sm:text-sm text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
+                    {s.quotaReachedBody}
+                  </p>
                 </div>
               )}
 
-              <form onSubmit={handleStudyAsk} className="space-y-2.5">
-                <textarea
-                  rows={2}
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  placeholder={s.studyPromptPlaceholder}
-                  disabled={asking}
-                  className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-stone-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
-                />
-                <input
-                  type="text"
-                  value={candidateAnswer}
-                  onChange={(e) => setCandidateAnswer(e.target.value)}
-                  placeholder={s.candidateAnswerPlaceholder}
-                  disabled={asking}
-                  className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-stone-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
-                />
-                <button
-                  type="submit"
-                  disabled={!prompt.trim() || asking}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold transition-colors"
-                >
-                  {asking && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>{s.askStudyBtn}</span>
-                </button>
-              </form>
+              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-800 p-5 space-y-4 shadow-sm">
+                <div className="space-y-1.5">
+                  <div className="text-xs font-semibold text-stone-600 dark:text-slate-300 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                    <span>{s.studyTopicsLabel}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {STUDY_QUICK_TOPICS.map((topic) => (
+                      <button
+                        key={topic.id}
+                        type="button"
+                        onClick={() => setPrompt(topic.prompt)}
+                        className="px-3 py-1 rounded-full text-xs font-medium bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-700 text-stone-700 dark:text-slate-200 hover:border-indigo-500 hover:text-indigo-700 dark:hover:text-indigo-300 transition-colors cursor-pointer"
+                      >
+                        {uiLang === 'bn' ? topic.labelBn : topic.labelEn}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <form onSubmit={handleStudyAsk} className="space-y-3">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="study-prompt-input"
+                      className="block text-xs font-medium text-stone-700 dark:text-slate-300"
+                    >
+                      {s.studyPromptLabel}
+                    </label>
+                    <textarea
+                      id="study-prompt-input"
+                      rows={3}
+                      value={prompt}
+                      onChange={(e) => setPrompt(e.target.value)}
+                      placeholder={s.studyPromptPlaceholder}
+                      disabled={asking}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 dark:border-slate-600 bg-white dark:bg-slate-950 text-sm sm:text-base leading-relaxed text-stone-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="study-candidate-input"
+                      className="block text-xs font-medium text-stone-700 dark:text-slate-300"
+                    >
+                      {s.candidateAnswerLabel}
+                    </label>
+                    <input
+                      id="study-candidate-input"
+                      type="text"
+                      value={candidateAnswer}
+                      onChange={(e) => setCandidateAnswer(e.target.value)}
+                      placeholder={s.candidateAnswerPlaceholder}
+                      disabled={asking}
+                      className="w-full px-3.5 py-2 rounded-xl border border-stone-300 dark:border-slate-600 bg-white dark:bg-slate-950 text-xs sm:text-sm text-stone-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={!prompt.trim() || asking}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer"
+                  >
+                    {asking && <Loader2 className="w-4 h-4 animate-spin" />}
+                    <span>{s.askStudyBtn}</span>
+                  </button>
+                </form>
+              </div>
 
               {turnResult && (
-                <div className="space-y-3 pt-2 border-t border-stone-100 dark:border-slate-800">
-                  <div className="flex items-center gap-2 flex-wrap text-[11px]">
-                    <span className="px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-200 font-semibold">
-                      {turnResult.outcome_status}
+                <div className="rounded-2xl bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-800 p-5 space-y-4 shadow-sm">
+                  <div className="flex items-center gap-2 flex-wrap text-xs">
+                    <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-200 border border-indigo-200 dark:border-indigo-800 font-semibold">
+                      {outcomeLabel(turnResult.outcome_status)}
                     </span>
                     {turnResult.safety_redirected && (
-                      <span className="px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950 text-amber-800 dark:text-amber-200 font-semibold">
+                      <span className="px-2.5 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800 font-semibold">
                         {s.noCreditUsedNotice}
                       </span>
                     )}
                     {typeof turnResult.rubric_score === 'number' && (
-                      <span className="px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-200 font-mono font-semibold">
-                        Rubric: {Math.round(turnResult.rubric_score * 100)}%
+                      <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800 font-mono font-semibold">
+                        {s.rubricLabel}: {fmtNum(Math.round(turnResult.rubric_score * 100))}%
                       </span>
                     )}
                   </div>
 
-                  <div className="text-sm text-stone-800 dark:text-slate-200 whitespace-pre-line leading-relaxed bg-stone-50 dark:bg-slate-950/60 p-3.5 rounded-xl border border-stone-200 dark:border-slate-800">
+                  {uiLang === 'bn' && s.englishSourceNote && turnResult.sources.length > 0 && (
+                    <div className="px-3.5 py-2 rounded-xl bg-stone-50 dark:bg-slate-950 border border-stone-200 dark:border-slate-800 text-xs text-stone-700 dark:text-slate-300">
+                      {s.englishSourceNote}
+                    </div>
+                  )}
+
+                  <div className="text-sm sm:text-base text-stone-800 dark:text-slate-100 whitespace-pre-line leading-relaxed bg-stone-50 dark:bg-slate-950/70 p-4 rounded-xl border border-stone-200 dark:border-slate-800">
                     {turnResult.answer}
                   </div>
 
+                  {turnResult.rubric_scores && (
+                    <div className="flex flex-wrap gap-3 text-xs text-stone-700 dark:text-slate-300">
+                      <span>
+                        {s.anatomicalAccuracyLabel}:{' '}
+                        <strong className="font-mono">
+                          {fmtNum(Math.round((turnResult.rubric_scores.anatomical_accuracy ?? 0) * 100))}%
+                        </strong>
+                      </span>
+                      <span>
+                        {s.evidenceAdherenceLabel}:{' '}
+                        <strong className="font-mono">
+                          {fmtNum(Math.round((turnResult.rubric_scores.evidence_adherence ?? 0) * 100))}%
+                        </strong>
+                      </span>
+                    </div>
+                  )}
+
                   {turnResult.sources.length > 0 && (
-                    <div className="grid sm:grid-cols-2 gap-2.5">
+                    <div className="grid md:grid-cols-2 gap-3">
                       {turnResult.sources.map((src) => (
                         <div
                           key={src.chunk_id}
-                          className="p-3 rounded-xl border border-stone-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-1 text-xs"
+                          className="p-3.5 rounded-xl border border-stone-200 dark:border-slate-800 bg-stone-50/70 dark:bg-slate-950 space-y-1.5 text-xs sm:text-sm"
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span
-                              className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                              className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
                                 src.source_bucket === 'ward_notes'
                                   ? 'bg-indigo-100 dark:bg-indigo-950 text-indigo-800 dark:text-indigo-200'
                                   : 'bg-teal-100 dark:bg-teal-950 text-teal-800 dark:text-teal-200'
@@ -509,14 +680,16 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({ uiLang, onSwitch
                             >
                               {src.source_bucket === 'ward_notes' ? s.wardNotesTag : s.textbookTag}
                             </span>
-                            <span className="text-[10px] font-mono text-stone-400">
+                            <span className="text-xs font-mono text-stone-600 dark:text-slate-400">
                               {src.rerank_score.toFixed(2)}
                             </span>
                           </div>
-                          <div className="font-semibold text-stone-800 dark:text-slate-200 truncate">
-                            [{src.rank}] {src.source_title}
+                          <div className="font-semibold text-stone-900 dark:text-slate-100">
+                            [{fmtNum(src.rank)}] {src.source_title}
                           </div>
-                          <p className="text-stone-600 dark:text-slate-400 line-clamp-3">{src.text}</p>
+                          <p className="text-xs text-stone-700 dark:text-slate-300 leading-relaxed line-clamp-4">
+                            {src.text}
+                          </p>
                         </div>
                       ))}
                     </div>

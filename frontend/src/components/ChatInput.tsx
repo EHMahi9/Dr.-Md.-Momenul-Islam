@@ -113,7 +113,11 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           onSubmit={handleSubmit}
           className="bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 rounded-2xl shadow-sm focus-within:border-teal-600 dark:focus-within:border-teal-500 transition-colors p-2.5 sm:p-3 space-y-2"
         >
+          <label htmlFor="health-chat-composer" className="sr-only">
+            {s.placeholder}
+          </label>
           <textarea
+            id="health-chat-composer"
             value={input}
             onChange={(e) => setInput(e.target.value.slice(0, MAX_INPUT_CHARS))}
             onKeyDown={handleKeyDown}
@@ -121,7 +125,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
             placeholder={s.placeholder}
             rows={2}
             disabled={isLoading}
-            className="w-full resize-none bg-transparent text-sm text-stone-900 dark:text-slate-100 px-1.5 py-1 focus:outline-none placeholder:text-stone-400 dark:placeholder:text-slate-500 disabled:opacity-50"
+            className="w-full resize-none bg-transparent text-sm leading-relaxed text-stone-900 dark:text-slate-100 px-1.5 py-1 focus:outline-none placeholder:text-stone-500 dark:placeholder:text-slate-400 disabled:opacity-50"
           />
 
           {micNote && (
@@ -169,8 +173,9 @@ export const ChatInput: React.FC<ChatInputProps> = ({
 
               <button
                 type="submit"
+                aria-label={s.ask}
                 disabled={!input.trim() || isLoading}
-                className="h-9 px-3.5 bg-teal-700 hover:bg-teal-800 disabled:bg-stone-200 dark:disabled:bg-slate-800 text-white disabled:text-stone-400 dark:disabled:text-slate-500 text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                className="h-9 px-3.5 bg-teal-700 hover:bg-teal-800 disabled:bg-stone-200 dark:disabled:bg-slate-800 text-white disabled:text-stone-500 dark:disabled:text-slate-400 text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
               >
                 {isLoading ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -184,7 +189,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
             </div>
           </div>
         </form>
-        <p className="text-center text-[10.5px] text-stone-400 dark:text-slate-500 mt-1.5">
+        <p className="text-center text-[11px] text-stone-600 dark:text-slate-300 mt-1.5">
           {s.footerDisclaimer}
         </p>
       </div>

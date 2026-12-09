@@ -10,10 +10,12 @@
 
 ## 2. Accounts, Role Separation, and Secrets
 - Application roles implemented in `accounts.role`:
-  - `learner` (self-registration via `POST /api/v1/auth/register`; role field forbidden on registration to prevent privilege escalation).
+  - `learner` (self-registration via `POST /api/v1/auth/register` with `>=8` char password; role field forbidden on registration to prevent privilege escalation).
   - `admin` (account provisioning & voucher/subscription entitlement management via `GET /api/v1/admin/accounts`, `POST /api/v1/admin/entitlements/grant`, audited in `admin_audit_logs`; **zero access** to clinical transcripts or learner Study prompts).
   - `developer` (redacted operational diagnostics via `GET /api/v1/dev/diagnostics`: schema revision, retrieval counts, table row counts only; **zero PII or clinical transcripts**).
-- Production startup strictly requires separate non-weak JWT secrets: `VIVA_AUTH_SECRET`, `ADMIN_JWT_SECRET`, and `DEV_JWT_SECRET`.
+- Production startup strictly requires **distinct** non-weak JWT secrets: `VIVA_AUTH_SECRET`, `ADMIN_JWT_SECRET`, and `DEV_JWT_SECRET`.
+- Option **B1** Global Account Shell UI exposes unified Sign-In / Registration / Password Change (`POST /api/v1/auth/change-password`) / Sign-Out across Header & Sidebar while keeping emergency and general `Health Info` zero-friction for guests (`PR-02`, `SP-04`).
+- Privileged staff provisioning/deactivation & password reset are handled safely offline via `scripts/manage_accounts.py` (with automatic `token_version` bump & `admin_audit_logs` entry); `/auth/login` (12/min) and `/auth/register` (6/min) use dedicated rate-limit buckets isolated from public `Health Info`.
 - Logout revokes caller token `jti` immediately via `revoked_tokens`.
 
 ## 3. $0 Extractive Study Mode & 5-Turn Trial Policy

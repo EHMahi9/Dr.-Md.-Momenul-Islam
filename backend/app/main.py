@@ -43,6 +43,8 @@ RATE_LIMIT_PUBLIC_MAX_REQUESTS = 60
 RATE_LIMIT_SESSION_MAX_REQUESTS = 60
 RATE_LIMIT_IP_AGGREGATE_MAX_REQUESTS = 300
 RATE_LIMIT_PROBE_MAX_REQUESTS = 300
+RATE_LIMIT_AUTH_LOGIN_MAX_REQUESTS = 12
+RATE_LIMIT_AUTH_REGISTER_MAX_REQUESTS = 6
 RATE_LIMIT_MAX_TRACKED_KEYS = 10000
 
 
@@ -509,6 +511,8 @@ class SlidingWindowRateLimitMiddleware:
         session_max_requests: int = RATE_LIMIT_SESSION_MAX_REQUESTS,
         ip_aggregate_max_requests: int = RATE_LIMIT_IP_AGGREGATE_MAX_REQUESTS,
         probe_max_requests: int = RATE_LIMIT_PROBE_MAX_REQUESTS,
+        auth_login_max_requests: int = RATE_LIMIT_AUTH_LOGIN_MAX_REQUESTS,
+        auth_register_max_requests: int = RATE_LIMIT_AUTH_REGISTER_MAX_REQUESTS,
     ) -> None:
         self.app = app
         self.limiter = limiter
@@ -517,10 +521,25 @@ class SlidingWindowRateLimitMiddleware:
         self.ip_aggregate_max_requests = _validate_positive_int(ip_aggregate_max_requests, "ip_aggregate_max_requests")
         self.probe_max_requests = _validate_positive_int(probe_max_requests, "probe_max_requests")
 
+        self.auth_limits = {
+            f"{settings.API_V1_PREFIX}/auth/login": (
+                "auth_login", _validate_positive_int(auth_login_max_requests, "auth_login_max_requests"),
+            ),
+            f"{settings.API_V1_PREFIX}/auth/register": (
+                "auth_register", _validate_positive_int(auth_register_max_requests, "auth_register_max_requests"),
+            ),
+        }
+
     def _evaluate_request(self, scope: Scope) -> Tuple[bool, int, int, int]:
         path = scope.get("path", "")
         trusted_nets = self.limiter.trusted_proxy_networks or self.limiter.trusted_proxies
         client_ip = _resolve_client_identity_ip(scope, trusted_nets)
+
+        auth_limit = self.auth_limits.get(path)
+        if scope.get("method") == "POST" and auth_limit is not None:
+            bucket, limit = auth_limit
+            allowed, rem, retry = self.limiter.check_and_record((bucket, client_ip), limit)
+            return allowed, limit, rem, retry
 
         if path in (
             "/api/health",
@@ -872,6 +891,9 @@ async def lifespan(app: FastAPI):
 def create_app(
     security_config: Optional[SecurityConfigSnapshot] = None,
     rate_limiter: Optional[SlidingWindowRateLimiter] = None,
+    *,
+    auth_login_max_requests: int = RATE_LIMIT_AUTH_LOGIN_MAX_REQUESTS,
+    auth_register_max_requests: int = RATE_LIMIT_AUTH_REGISTER_MAX_REQUESTS,
 ) -> FastAPI:
     sec = security_config if security_config is not None else resolve_security_config()
     if rate_limiter is not None:
@@ -969,7 +991,11 @@ def create_app(
     # SecurityHeadersMiddleware -> CORSMiddleware -> RequestBodySizeLimitMiddleware ->
     # SlidingWindowRateLimitMiddleware -> SanitizedInternalErrorMiddleware (inside middleware stack, outside ExceptionMiddleware)
     app_instance.add_middleware(SanitizedInternalErrorMiddleware)
-    app_instance.add_middleware(SlidingWindowRateLimitMiddleware, limiter=active_limiter)
+    app_instance.add_middleware(
+        SlidingWindowRateLimitMiddleware, limiter=active_limiter,
+        auth_login_max_requests=auth_login_max_requests,
+        auth_register_max_requests=auth_register_max_requests,
+    )
     app_instance.add_middleware(RequestBodySizeLimitMiddleware, max_body_bytes=MAX_PAYLOAD_BYTES)
     app_instance.add_middleware(
         CORSMiddleware,

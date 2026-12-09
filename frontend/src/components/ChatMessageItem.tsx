@@ -392,7 +392,7 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
                   </span>
                 )}
               </div>
-              <span className="text-[11px] text-stone-400 dark:text-slate-500">{message.timestamp}</span>
+              <span className="text-[11px] text-stone-600 dark:text-slate-300">{message.timestamp}</span>
             </div>
 
             {/* Clarification / Out-of-Scope Guided Prompt */}
@@ -538,8 +538,9 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
                 {evidence.length > 0 && (
                   <button
                     type="button"
+                    aria-expanded={showEvidence}
                     onClick={() => setShowEvidence((p) => !p)}
-                    className="inline-flex items-center gap-1.5 font-medium text-teal-700 dark:text-teal-300 hover:underline cursor-pointer"
+                    className="inline-flex items-center gap-1.5 font-medium text-teal-700 dark:text-teal-300 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 rounded px-1 py-0.5 cursor-pointer"
                   >
                     <Layers className="w-3.5 h-3.5" />
                     <span>{strings.sourcesLabel(evidence.length)}</span>
@@ -550,8 +551,9 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
                 {assessment && (
                   <button
                     type="button"
+                    aria-expanded={showDiagnostics}
                     onClick={() => setShowDiagnostics((p) => !p)}
-                    className="inline-flex items-center gap-1 text-stone-500 dark:text-slate-400 hover:text-stone-800 dark:hover:text-slate-200 cursor-pointer"
+                    className="inline-flex items-center gap-1 text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 rounded px-1 py-0.5 cursor-pointer"
                   >
                     <Info className="w-3.5 h-3.5" />
                     <span>{strings.diagnosticsLabel}</span>
@@ -571,24 +573,24 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
                     <div className="flex flex-wrap gap-1.5 pt-0.5 text-[11px]">
                       {message.contextState.body_location && (
                         <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700">
-                          Location: {message.contextState.body_location}
+                          {strings.locationLabel}: {message.contextState.body_location}
                         </span>
                       )}
                       {message.contextState.symptom && (
                         <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700">
-                          Symptom: {message.contextState.symptom}
+                          {strings.symptomLabel}: {message.contextState.symptom}
                         </span>
                       )}
                       {message.contextState.duration && (
                         <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700">
-                          Duration: {message.contextState.duration}
+                          {strings.durationLabel}: {message.contextState.duration}
                         </span>
                       )}
                     </div>
                   )}
                 {message.retrievalMetadata && (
-                  <p className="text-[11px] font-mono text-stone-500 dark:text-slate-400">
-                    {message.retrievalMetadata.strategy_name} · {message.retrievalMetadata.active_chunks_count} chunks
+                  <p className="text-[11px] font-mono text-stone-600 dark:text-slate-300">
+                    {message.retrievalMetadata.strategy_name} · {message.retrievalMetadata.active_chunks_count} {strings.chunksLabel}
                   </p>
                 )}
               </div>
