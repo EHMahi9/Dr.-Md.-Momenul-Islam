@@ -76,7 +76,7 @@ def _format_extractive_study_answer(
     textbook_chunks = [c for c in chunks if _source_bucket(c.parent_source_id) == "textbook"]
 
     sections: list[str] = [
-        "Grounded Surgical Study Synthesis ($0 Extractive Mode — strictly source-separated):"
+        "Grounded Surgical Study Synthesis (Source-Separated Reference):"
     ]
     if ward_chunks:
         sections.append("\nDr. Md. Momenul Islam — Ward Notes & Thesis Excerpts:")
