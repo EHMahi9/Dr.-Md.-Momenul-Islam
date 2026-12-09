@@ -875,19 +875,35 @@ def evaluate_viva_assessment_rubric(
         # Factual error receives 0.0 score even if retrieval confidence is high (ARCH-P3-06)
         return 0.0, {"anatomical_accuracy": 0.0, "evidence_adherence": 0.0}
 
-    # Anatomical accuracy: measures presence of key operative/anatomical landmarks without errors
+    # Anatomical accuracy: score strictly from evaluated_answer (avoid false credit from prompt text)
     SURGICAL_LANDMARKS = [
         "fascia", "ring", "canal", "vessels", "nerve", "tendon", "ligament", "hernia",
         "burn", "water", "cooling", "tissue", "epidermis", "dermis", "subcutaneous", "wound"
     ]
-    matched_landmarks = sum(1 for lm in SURGICAL_LANDMARKS if lm in input_lower or lm in answer_lower)
-    anatomical_accuracy = round(min(1.0, 0.65 + 0.05 * min(matched_landmarks, 6)), 2)
+    matched_landmarks = sum(1 for lm in SURGICAL_LANDMARKS if lm in answer_lower)
+    anatomical_accuracy = (
+        round(min(1.0, 0.25 + 0.15 * min(matched_landmarks, 5)), 2)
+        if matched_landmarks > 0
+        else 0.0
+    )
 
-    # Evidence adherence: measures lexical and conceptual grounding on authoritative evidence
-    ev_tokens = set(re.findall(r"\b[a-z]{4,}\b", " ".join(getattr(c, "text", "") for c in evidence_chunks).lower()))
-    ans_tokens = set(re.findall(r"\b[a-z]{4,}\b", answer_lower))
-    overlap = len(ev_tokens.intersection(ans_tokens)) / max(len(ev_tokens), 1)
-    evidence_adherence = round(min(0.95, max(0.70, 0.70 + 0.30 * overlap)), 2)
+    # Evidence adherence: measure substantive lexical overlap of evaluated_answer against evidence
+    _stop = {
+        "that", "this", "with", "from", "have", "were", "been", "will", "what", "when",
+        "where", "which", "about", "there", "their", "your", "should", "could", "would",
+        "into", "also", "only", "they", "them", "then", "than", "more", "some", "such", "very",
+    }
+    ev_tokens = set(re.findall(r"\b[a-z]{4,}\b", " ".join(getattr(c, "text", "") for c in evidence_chunks).lower())) - _stop
+    ans_tokens = set(re.findall(r"\b[a-z]{4,}\b", answer_lower)) - _stop
+    if not ans_tokens or not ev_tokens:
+        overlap = 0.0
+    else:
+        overlap = len(ev_tokens.intersection(ans_tokens)) / max(min(len(ans_tokens), len(ev_tokens)), 1)
+    evidence_adherence = round(min(0.98, overlap), 2)
+
+    # Zero overall grounding/landmarks -> zero anatomical credit as well
+    if evidence_adherence == 0.0 and matched_landmarks == 0:
+        anatomical_accuracy = 0.0
 
     # Composite score: weighted combination (50% anatomical accuracy + 50% evidence adherence)
     composite_score = round(0.5 * anatomical_accuracy + 0.5 * evidence_adherence, 2)

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -51,6 +51,27 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   const [newPass, setNewPass] = useState('');
   const [showNewPass, setShowNewPass] = useState(false);
   const [pwMsg, setPwMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPassword('');
+    setCurPass('');
+    setNewPass('');
+    setShowPass(false);
+    setShowNewPass(false);
+    setError(null);
+    setPwMsg(null);
+  }, [isOpen, profile]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -248,11 +269,11 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                 {profile.role === 'learner' && (
                   <div className="pt-1 flex items-center justify-between text-xs text-stone-700 dark:text-slate-300">
                     <span>
-                      {a.planLabels[profile.plan_code] || profile.plan_code}
+                      {(profile.plan_code && a.planLabels[profile.plan_code]) || profile.plan_code || 'FREE_TRIAL'}
                     </span>
                     <span className="font-semibold text-teal-800 dark:text-teal-300">
                       {profile.has_active_subscription
-                        ? s.subscribedBadge(a.planLabels[profile.plan_code] || profile.plan_code)
+                        ? s.subscribedBadge((profile.plan_code && a.planLabels[profile.plan_code]) || profile.plan_code || 'SUBSCRIBER')
                         : s.freeRemainingBadge(profile.remaining_free_turns, profile.free_turns_limit)}
                     </span>
                   </div>

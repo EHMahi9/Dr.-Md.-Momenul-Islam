@@ -94,6 +94,13 @@ async def manage(args):
                 result = await db.execute(update(Account).where(Account.id == account_id).values(**changes))
                 if result.rowcount != 1:
                     raise AccountOperationError("Account not found.")
+                if args.command == "set-role" and args.role == "learner":
+                    has_cand = await db.scalar(select(Candidate.id).where(Candidate.account_id == account_id))
+                    if has_cand is None:
+                        db.add(Candidate(external_id=f"acct-{account_id}", account_id=account_id))
+                    has_ent = await db.scalar(select(StudyEntitlement.account_id).where(StudyEntitlement.account_id == account_id))
+                    if has_ent is None:
+                        db.add(StudyEntitlement(account_id=account_id))
             db.add(AdminAuditLog(
                 actor_role="operator_cli", action=args.command,
                 target_account_id=account_id, details_json=details,

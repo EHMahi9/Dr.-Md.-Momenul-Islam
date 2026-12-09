@@ -105,7 +105,11 @@ def token_response(account: Account, candidate_id: str | None, entitlement: Stud
 
 
 async def find_entitlement(db: AsyncSession, account_id: str) -> StudyEntitlement | None:
-    return await db.scalar(select(StudyEntitlement).where(StudyEntitlement.account_id == account_id))
+    return await db.scalar(
+        select(StudyEntitlement)
+        .where(StudyEntitlement.account_id == account_id)
+        .execution_options(populate_existing=True)
+    )
 
 
 @router.post("/register", status_code=201)

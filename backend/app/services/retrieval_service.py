@@ -618,11 +618,10 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
         clean_query = query.strip()
         q_emb = self.dense_model.encode([f"query: {clean_query}"], normalize_embeddings=True)
         dense_scores = np.dot(q_emb, self._surgical_embeddings.T)[0]
-        top_indices = np.argsort(-dense_scores)[: settings.SURGICAL_DENSE_K]
-        cand_cids = [self._surgical_chunks[int(idx)]["chunk_id"] for idx in top_indices]
-        cand_dense = [float(dense_scores[int(idx)]) for idx in top_indices]
+        top_indices = [int(idx) for idx in np.argsort(-dense_scores)[: settings.SURGICAL_DENSE_K]]
+        cand_dense = [float(dense_scores[idx]) for idx in top_indices]
 
-        pairs = [[clean_query, self._surgical_chunks_by_id[cid]["text"]] for cid in cand_cids]
+        pairs = [[clean_query, self._surgical_chunks[idx]["text"]] for idx in top_indices]
         bucket_order = sorted(range(len(pairs)), key=lambda idx: len(pairs[idx][1]))
         bucketed_pairs = [pairs[idx] for idx in bucket_order]
         bucketed_scores = self.reranker.predict(bucketed_pairs, batch_size=5)
@@ -632,30 +631,37 @@ class FrozenDualAnchorRetrievalService(BaseRetrievalService):
 
         blended: List[float] = []
         overlaps: List[float] = []
-        for cid, r_score, d_score in zip(cand_cids, raw_rerank, cand_dense):
-            ov = compute_token_overlap(clean_query, self._surgical_chunks_by_id[cid]["text"])
+        for row_idx, r_score, d_score in zip(top_indices, raw_rerank, cand_dense):
+            ov = compute_token_overlap(clean_query, self._surgical_chunks[row_idx]["text"])
             overlaps.append(ov)
             blended.append(float(r_score) + settings.LAMBDA_DENSE_FUSION * d_score + settings.ALPHA_LEXICAL_OVERLAP * ov)
 
         order = np.argsort(-np.array(blended))[:top_k]
         results: List[RetrievedEvidenceChunk] = []
-        for rank_idx, i in enumerate(order, start=1):
-            cid = cand_cids[int(i)]
-            c_info = self._surgical_chunks_by_id[cid]
+        rank_counter = 1
+        for i in order:
+            pos = int(i)
+            score_val = float(blended[pos])
+            rr_val = float(raw_rerank[pos])
+            ov_val = float(overlaps[pos])
+            if score_val < 0.22 or (rr_val < 0.05 and ov_val < 0.25):
+                continue
+            c_info = self._surgical_chunks[top_indices[pos]]
             title = c_info.get("source_title", "Surgical Reference").replace("\n", " ").strip()
             results.append(
                 RetrievedEvidenceChunk(
-                    rank=rank_idx,
-                    chunk_id=cid,
+                    rank=rank_counter,
+                    chunk_id=c_info["chunk_id"],
                     parent_source_id=c_info["parent_source_id"],
                     source_title=title,
                     source_url=c_info.get("requested_url", ""),
                     text=c_info["text"],
-                    rerank_score=round(min(1.0, max(0.0, float(blended[int(i)]))), 4),
-                    raw_dense_score=round(float(cand_dense[int(i)]), 4),
-                    lexical_overlap=round(float(overlaps[int(i)]), 4),
+                    rerank_score=round(min(1.0, max(0.0, score_val)), 4),
+                    raw_dense_score=round(float(cand_dense[pos]), 4),
+                    lexical_overlap=round(ov_val, 4),
                 )
             )
+            rank_counter += 1
         return clean_query.lower(), results
 
 # Singleton instance

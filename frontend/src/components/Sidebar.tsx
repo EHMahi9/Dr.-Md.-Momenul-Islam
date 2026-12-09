@@ -321,7 +321,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {profile
                 ? profile.role === 'learner'
                   ? profile.has_active_subscription
-                    ? st.subscribedBadge(a.planLabels[profile.plan_code] || profile.plan_code)
+                    ? st.subscribedBadge((profile.plan_code && a.planLabels[profile.plan_code]) || profile.plan_code || 'SUBSCRIBER')
                     : st.freeRemainingBadge(profile.remaining_free_turns, profile.free_turns_limit)
                   : a.roleLabels[profile.role]
                 : a.createAccount}

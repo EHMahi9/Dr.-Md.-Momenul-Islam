@@ -447,8 +447,12 @@ class SlidingWindowRateLimiter:
 
             q = self._buckets.get(key)
             if q is None:
-                while len(self._buckets) >= self.max_keys:
-                    self._buckets.popitem(last=False)
+                if len(self._buckets) >= self.max_keys:
+                    expired_keys = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
+                    for k in expired_keys:
+                        self._buckets.pop(k, None)
+                    while len(self._buckets) >= self.max_keys:
+                        self._buckets.popitem(last=False)
                 q = deque()
                 self._buckets[key] = q
             else:
@@ -623,11 +627,25 @@ class SlidingWindowRateLimitMiddleware:
 
         await self.app(scope, receive, send_with_rate_headers)
 
+async def purge_expired_revoked_tokens(db: Any) -> int:
+    """Delete expired rows from revoked_tokens so the revocation table does not grow unbounded."""
+    from datetime import datetime, timezone
+    from sqlalchemy import delete
+    from app.models.schema import RevokedToken
+
+    res = await db.execute(
+        delete(RevokedToken).where(RevokedToken.expires_at < datetime.now(timezone.utc))
+    )
+    purged = int(res.rowcount or 0)
+    await db.commit()
+    return purged
+
+
 async def retention_purge_worker_loop(interval_sec: int = 3600):
     """
     Automated background worker running on a defined interval (default 3600s)
-    to purge expired candidate sessions and idempotency records after their approved
-    30-day lease-expiry grace period, while preserving emergency audit records.
+    to purge expired candidate sessions, idempotency records, and expired revoked tokens
+    after their grace period, while preserving emergency audit records.
     (B41-P1-07, B41-P3-09, B42-P5-06, #1E-D)
     """
     from app.core.database import async_session_factory
@@ -641,11 +659,13 @@ async def retention_purge_worker_loop(interval_sec: int = 3600):
                 async with async_session_factory() as db:
                     purged_count = await purge_expired_sessions_atomic(db)
                     idempotency_purged_count = await cleanup_expired_idempotency_records(db)
-                    if purged_count > 0 or idempotency_purged_count > 0:
+                    revoked_purged_count = await purge_expired_revoked_tokens(db)
+                    if purged_count > 0 or idempotency_purged_count > 0 or revoked_purged_count > 0:
                         logger.info(
-                            "Retention purge worker cleaned sessions=%d idempotency_records=%d",
+                            "Retention purge worker cleaned sessions=%d idempotency_records=%d revoked_tokens=%d",
                             purged_count,
                             idempotency_purged_count,
+                            revoked_purged_count,
                         )
             except Exception as e:
                 logger.error("Retention purge worker execution failed (%s)", type(e).__name__)
@@ -729,9 +749,12 @@ class SecurityHeadersMiddleware:
         if status_code >= 400:
             return True
         sessions_prefix = f"{settings.API_V1_PREFIX}/sessions"
+        auth_prefix = f"{settings.API_V1_PREFIX}/auth"
+        study_prefix = f"{settings.API_V1_PREFIX}/study"
+        admin_prefix = f"{settings.API_V1_PREFIX}/admin"
         return (
-            path == sessions_prefix
-            or path.startswith(f"{sessions_prefix}/")
+            path in (sessions_prefix, auth_prefix, study_prefix, admin_prefix)
+            or path.startswith((f"{sessions_prefix}/", f"{auth_prefix}/", f"{study_prefix}/", f"{admin_prefix}/"))
             or path in ("/api/query", f"{settings.API_V1_PREFIX}/chat", f"{settings.API_V1_PREFIX}/retrieve")
         )
 
@@ -944,6 +967,12 @@ def create_app(
             for err in exc.errors()
         ]
         logger.warning("Request validation error on %s (%d error(s))", request.url.path, len(errs))
+        if request.url.path == "/api/query":
+            return make_compat_error_response(
+                status_code=422,
+                code="invalid_request",
+                message="Invalid request payload or parameters.",
+            )
         return JSONResponse(status_code=422, content={"detail": errs})
 
     @app_instance.exception_handler(SQLAlchemyError)
@@ -960,15 +989,25 @@ def create_app(
                 classified.status_code,
             )
             headers = {"Retry-After": classified.retry_after} if classified.retry_after else None
+            if request.url.path == "/api/query":
+                return make_compat_error_response(
+                    status_code=classified.status_code,
+                    code="service_unavailable",
+                    message=classified.message,
+                    headers=headers,
+                )
             return JSONResponse(
                 status_code=classified.status_code,
                 content={"detail": {"error": classified.error_code, "message": classified.message}},
                 headers=headers,
             )
         logger.error("Unhandled database error on %s (%s)", request.url.path, type(exc).__name__)
-        return JSONResponse(
+        return _compat_or_legacy_error(
+            path=request.url.path,
             status_code=500,
-            content={"detail": "DATABASE_ERROR: An unexpected database error occurred."},
+            compat_code="internal_error",
+            compat_message="An unexpected database error occurred.",
+            legacy_detail="DATABASE_ERROR: An unexpected database error occurred.",
         )
 
     @app_instance.exception_handler(Exception)

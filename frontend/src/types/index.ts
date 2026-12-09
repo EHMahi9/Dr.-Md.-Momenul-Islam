@@ -266,7 +266,7 @@ export interface StudyQuotaStatus {
   account_id: string;
   email: string;
   role: UserRole;
-  plan_code: string;
+  plan_code: string | null;
   status: string;
   free_turns_limit: number;
   free_turns_used: number;
@@ -303,7 +303,7 @@ export interface AdminAccountSummary {
   role: UserRole;
   status: string;
   account_status?: string;
-  plan_code: string;
+  plan_code: string | null;
   free_turns_limit: number;
   free_turns_used: number;
   remaining_free_turns: number;

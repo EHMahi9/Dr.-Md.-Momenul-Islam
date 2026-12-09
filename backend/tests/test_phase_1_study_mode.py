@@ -397,3 +397,108 @@ def test_surgical_corpus_tamper_rejection_and_real_chunk_count(monkeypatch, tmp_
     with pytest.raises(RuntimeError, match="SECURITY_SURGICAL_MANIFEST_DIGEST_MISMATCH"):
         svc_bad._ensure_surgical_loaded()
 
+
+def test_surgical_retrieval_row_index_handles_duplicate_chunk_ids_and_weak_filter():
+    import threading
+    from types import SimpleNamespace
+    import numpy as np
+    from app.services.retrieval_service import FrozenDualAnchorRetrievalService
+
+    svc = FrozenDualAnchorRetrievalService.__new__(FrozenDualAnchorRetrievalService)
+    svc._surgical_load_lock = threading.Lock()
+    svc._surgical_chunks = [
+        {
+            "chunk_id": "DOC-MMI-DUP-000",
+            "parent_source_id": "DOC-MMI-DUP",
+            "source_title": "Cardiothoracic Q",
+            "text": "Acute aortic stenosis presentation in surgical ward notes.",
+        },
+        {
+            "chunk_id": "DOC-MMI-DUP-000",
+            "parent_source_id": "DOC-MMI-DUP",
+            "source_title": "Cardiothoracic Note",
+            "text": "Completely different fetal circulation ductus arteriosus passage.",
+        },
+    ]
+    svc._surgical_chunks_by_id = {c["chunk_id"]: c for c in svc._surgical_chunks}
+    svc._surgical_embeddings = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    svc.dense_model = SimpleNamespace(encode=lambda qs, normalize_embeddings=True: np.array([[0.99, 0.05]], dtype=np.float32))
+    svc.reranker = SimpleNamespace(predict=lambda pairs, batch_size=5: [0.92 if "aortic stenosis" in p[1] else 0.01 for p in pairs])
+
+    _, chunks = svc.retrieve_surgical("Acute aortic stenosis presentation", top_k=2)
+    assert len(chunks) == 1
+    assert "aortic stenosis" in chunks[0].text
+    assert chunks[0].source_title == "Cardiothoracic Q"
+
+    # Out-of-corpus query with zero rerank score and zero lexical overlap must return empty list
+    svc.reranker = SimpleNamespace(predict=lambda pairs, batch_size=5: [0.0001 for _ in pairs])
+    _, empty_chunks = svc.retrieve_surgical("best pepperoni pizza recipe", top_k=2)
+    assert empty_chunks == []
+
+
+def test_study_quote_bypass_blocked_rubric_zero_on_gibberish_and_no_store_headers(study_app):
+    client, sessions, _ = study_app
+    learner = _register_learner(client, "guard@example.test")
+    headers = {"Authorization": f"Bearer {learner['access_token']}"}
+
+    # Auth and Study routes must set Cache-Control: no-store
+    quota_res = client.get("/api/v1/study/quota", headers=headers)
+    assert quota_res.status_code == 200
+    assert "no-store" in quota_res.headers.get("cache-control", "").lower()
+
+    me_res = client.get("/api/v1/auth/me", headers=headers)
+    assert me_res.status_code == 200
+    assert "no-store" in me_res.headers.get("cache-control", "").lower()
+
+    # Quote-wrapped personal symptom must still be caught at 0 credit cost
+    quoted_sym = client.post(
+        "/api/v1/study/ask",
+        headers={**headers, "X-Idempotency-Key": "quoted-sym-1"},
+        json={"prompt": '"I have crushing chest pain right now"'},
+    )
+    assert quoted_sym.status_code == 200
+    assert quoted_sym.json()["safety_redirected"] is True
+    assert quoted_sym.json()["credit_deducted"] is False
+
+    # Unrelated gibberish candidate answer must receive 0.0 rubric score
+    gibberish = client.post(
+        "/api/v1/study/ask",
+        headers={**headers, "X-Idempotency-Key": "rubric-zero-1"},
+        json={
+            "prompt": "Discuss boundaries of Hesselbach's triangle",
+            "candidate_answer": "banana pizza table cloud",
+        },
+    )
+    assert gibberish.status_code == 200
+    payload = gibberish.json()
+    assert payload["rubric_score"] == 0.0
+    assert payload["rubric_scores"] == {"anatomical_accuracy": 0.0, "evidence_adherence": 0.0}
+    assert payload["credit_deducted"] is True
+
+
+def test_delete_session_403_does_not_disclose_candidate_id(study_app):
+    client, sessions, _ = study_app
+
+    async def seed():
+        async with sessions() as db:
+            c1 = Candidate(external_id="cand-priv-1", status="ACTIVE")
+            c2 = Candidate(external_id="cand-priv-2", status="ACTIVE")
+            db.add_all([c1, c2])
+            await db.flush()
+            s1 = CandidateSession(
+                candidate_id=c1.id,
+                process_generation_id="priv-test",
+                expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            )
+            db.add(s1)
+            await db.commit()
+            return c1.id, c2.id, s1.id
+
+    _, c2_id, s1_id = asyncio.run(seed())
+    t2 = create_candidate_token(c2_id)
+    res = client.delete(f"/api/v1/sessions/{s1_id}", headers={"Authorization": f"Bearer {t2}"})
+    assert res.status_code == 403
+    assert c2_id not in res.text
+    assert s1_id not in res.text
+
+

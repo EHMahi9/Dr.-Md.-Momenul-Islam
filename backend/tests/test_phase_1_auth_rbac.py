@@ -410,4 +410,47 @@ def test_manage_accounts_cli(tmp_path):
         assert [audit.action for audit in audits] == ["create", "reset-password", "set-status", "set-role"]
         assert all(audit.actor_role == "operator_cli" and audit.target_account_id == account.id for audit in audits)
         assert audits[1].details_json == {}
+
+    # Promoting an admin/developer account to learner must provision Candidate + StudyEntitlement
+    assert run("set-role", "--role", "learner").returncode == 0
+    with Session(engine) as db:
+        from app.models.schema import Candidate, StudyEntitlement
+
+        cand = db.scalar(select(Candidate).where(Candidate.account_id == account.id))
+        ent = db.scalar(select(StudyEntitlement).where(StudyEntitlement.account_id == account.id))
+        assert cand is not None
+        assert ent is not None
     engine.dispose()
+
+
+def test_revoked_tokens_purge_removes_only_expired_rows(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from app.main import purge_expired_revoked_tokens
+    from app.models.schema import RevokedToken
+
+    db_path = tmp_path / "revoked.db"
+
+    async def run_purge():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with sessions() as db:
+            acc = Account(email="revoke-test@example.test", password_hash="x", role="learner")
+            db.add(acc)
+            await db.flush()
+            now = datetime.now(timezone.utc)
+            db.add_all([
+                RevokedToken(jti="expired-jti", account_id=acc.id, expires_at=now - timedelta(hours=1)),
+                RevokedToken(jti="active-jti", account_id=acc.id, expires_at=now + timedelta(hours=1)),
+            ])
+            await db.commit()
+
+            deleted_count = await purge_expired_revoked_tokens(db)
+            assert deleted_count == 1
+            remaining = (await db.scalars(select(RevokedToken))).all()
+            assert [row.jti for row in remaining] == ["active-jti"]
+        await engine.dispose()
+
+    asyncio.run(run_purge())

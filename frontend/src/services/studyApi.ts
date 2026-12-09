@@ -59,32 +59,54 @@ async function studyFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const res = await fetch(`${API_BASE}${path}`, { ...init, headers });
-  const body = await res.json().catch(() => ({}));
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 60000);
 
-  if (res.status === 402) {
-    const detail = (body as { detail?: { message?: string; quota?: StudyQuotaStatus } })?.detail;
-    throw new QuotaExceededError(
-      detail?.message || 'Free Study Mode trial limit reached. Subscription or voucher required.',
-      detail?.quota,
-    );
-  }
-
-  if (!res.ok) {
-    const detail = (body as { detail?: string | { message?: string } })?.detail;
-    const msg =
-      typeof detail === 'string'
-        ? detail
-        : detail && typeof detail === 'object' && detail.message
-          ? detail.message
-          : `Request failed (HTTP ${res.status})`;
-    if (res.status === 401) {
-      setStudyToken(null);
+  const externalSignal = init.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
-    throw new StudyApiError(msg, res.status);
   }
 
-  return body as T;
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers,
+      signal: controller.signal,
+    });
+    const body = await res.json().catch(() => ({}));
+
+    if (res.status === 402) {
+      const detail = (body as { detail?: { message?: string; quota?: StudyQuotaStatus } })?.detail;
+      throw new QuotaExceededError(
+        detail?.message || 'Free Study Mode trial limit reached. Subscription or voucher required.',
+        detail?.quota,
+      );
+    }
+
+    if (!res.ok) {
+      const detail = (body as { detail?: string | { message?: string } })?.detail;
+      const msg =
+        typeof detail === 'string'
+          ? detail
+          : detail && typeof detail === 'object' && detail.message
+            ? detail.message
+            : `Request failed (HTTP ${res.status})`;
+      if (res.status === 401) {
+        setStudyToken(null);
+      }
+      throw new StudyApiError(msg, res.status);
+    }
+
+    return body as T;
+  } finally {
+    clearTimeout(timeoutId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
 }
 
 export async function registerStudyAccount(
@@ -155,6 +177,7 @@ export async function askStudyQuestion(
   prompt: string,
   candidateAnswer?: string,
   idempotencyKey?: string,
+  signal?: AbortSignal,
 ): Promise<StudyTurnResponse> {
   const idem =
     idempotencyKey ||
@@ -169,11 +192,12 @@ export async function askStudyQuestion(
       prompt,
       candidate_answer: candidateAnswer?.trim() || undefined,
     }),
+    signal,
   });
 }
 
-export async function fetchAdminAccounts(): Promise<{ accounts: AdminAccountSummary[] }> {
-  return studyFetch<{ accounts: AdminAccountSummary[] }>('/admin/accounts');
+export async function fetchAdminAccounts(limit = 50, offset = 0): Promise<{ accounts: AdminAccountSummary[] }> {
+  return studyFetch<{ accounts: AdminAccountSummary[] }>(`/admin/accounts?limit=${limit}&offset=${offset}`);
 }
 
 export async function grantAdminEntitlement(payload: {

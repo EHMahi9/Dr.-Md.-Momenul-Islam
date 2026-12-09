@@ -29,6 +29,17 @@ def _resolve_generation_flags() -> Tuple[bool, str]:
     return gen_enabled, eff_provider
 
 
+def _hash_file_sha256(path: str) -> Optional[str]:
+    """Compute SHA-256 hex digest synchronously inside a worker thread."""
+    if not os.path.exists(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
 async def check_readiness(
     db_session: AsyncSession,
     manifest_path: str,
@@ -81,66 +92,61 @@ async def check_readiness(
         return False, payload
 
     # 2. Manifest integrity
-    if os.path.exists(manifest_path):
-        try:
-            with open(manifest_path, "rb") as f:
-                m_bytes = f.read()
-            m_sha = hashlib.sha256(m_bytes).hexdigest().upper()
-            if m_sha == FROZEN_MANIFEST_SHA256:
-                checks["manifest"] = True
-            else:
-                logger.error(f"Manifest digest mismatch: got {m_sha}")
-                if include_diagnostics:
-                    checks["manifest_diagnostic"] = "Digest mismatch"
-                return False, {"status": "unhealthy", "checks": checks}
-        except Exception as e:
-            logger.error(f"Error reading manifest: {e}")
-            return False, {"status": "unhealthy", "checks": checks}
-    else:
+    try:
+        m_sha_low = await asyncio.to_thread(_hash_file_sha256, manifest_path)
+    except Exception as e:
+        logger.error(f"Error reading manifest: {e}")
+        return False, {"status": "unhealthy", "checks": checks}
+    if m_sha_low is None:
         logger.error("Manifest file missing")
+        return False, {"status": "unhealthy", "checks": checks}
+    m_sha = m_sha_low.upper()
+    if m_sha == FROZEN_MANIFEST_SHA256:
+        checks["manifest"] = True
+    else:
+        logger.error(f"Manifest digest mismatch: got {m_sha}")
+        if include_diagnostics:
+            checks["manifest_diagnostic"] = "Digest mismatch"
         return False, {"status": "unhealthy", "checks": checks}
 
     # 3. Embeddings integrity
-    if os.path.exists(embeddings_path):
-        try:
-            with open(embeddings_path, "rb") as f:
-                e_bytes = f.read()
-            e_sha = hashlib.sha256(e_bytes).hexdigest().upper()
-            if e_sha == FROZEN_EMBEDDINGS_SHA256:
-                checks["embeddings"] = True
-            else:
-                logger.error(f"Embeddings digest mismatch: got {e_sha}")
-                if include_diagnostics:
-                    checks["embeddings_diagnostic"] = "Digest mismatch"
-                return False, {"status": "unhealthy", "checks": checks}
-        except Exception as e:
-            logger.error(f"Error reading embeddings: {e}")
-            return False, {"status": "unhealthy", "checks": checks}
-    else:
+    try:
+        e_sha_low = await asyncio.to_thread(_hash_file_sha256, embeddings_path)
+    except Exception as e:
+        logger.error(f"Error reading embeddings: {e}")
+        return False, {"status": "unhealthy", "checks": checks}
+    if e_sha_low is None:
         logger.error("Embeddings file missing")
+        return False, {"status": "unhealthy", "checks": checks}
+    e_sha = e_sha_low.upper()
+    if e_sha == FROZEN_EMBEDDINGS_SHA256:
+        checks["embeddings"] = True
+    else:
+        logger.error(f"Embeddings digest mismatch: got {e_sha}")
+        if include_diagnostics:
+            checks["embeddings_diagnostic"] = "Digest mismatch"
         return False, {"status": "unhealthy", "checks": checks}
 
     # 4. Retrieval runtime & approved NHS corpus manifest integrity
     resolved_nhs_path = os.path.abspath(
         nhs_manifest_path or os.environ.get("CORPUS_MANIFEST_PATH") or settings.CORPUS_MANIFEST_PATH
     )
-    if not os.path.exists(resolved_nhs_path):
+    try:
+        nhs_sha = await asyncio.to_thread(_hash_file_sha256, resolved_nhs_path)
+    except Exception as e:
+        logger.error("Error reading approved NHS corpus manifest (%s)", type(e).__name__)
+        checks["manifest"] = False
+        return False, {"status": "unhealthy", "checks": checks}
+    if nhs_sha is None:
         logger.error("Approved NHS corpus manifest missing")
         if include_diagnostics:
             checks["manifest_diagnostic"] = "Approved NHS corpus manifest missing"
         return False, {"status": "unhealthy", "checks": checks}
-    try:
-        with open(resolved_nhs_path, "rb") as nf:
-            nhs_sha = hashlib.sha256(nf.read()).hexdigest().lower()
-        if nhs_sha != FROZEN_NHS_CORPUS_MANIFEST_SHA256:
-            logger.error("Approved NHS corpus manifest digest mismatch: got %s", nhs_sha)
-            checks["manifest"] = False
-            if include_diagnostics:
-                checks["manifest_diagnostic"] = "Approved NHS corpus manifest digest mismatch"
-            return False, {"status": "unhealthy", "checks": checks}
-    except Exception as e:
-        logger.error("Error reading approved NHS corpus manifest (%s)", type(e).__name__)
+    if nhs_sha != FROZEN_NHS_CORPUS_MANIFEST_SHA256:
+        logger.error("Approved NHS corpus manifest digest mismatch: got %s", nhs_sha)
         checks["manifest"] = False
+        if include_diagnostics:
+            checks["manifest_diagnostic"] = "Approved NHS corpus manifest digest mismatch"
         return False, {"status": "unhealthy", "checks": checks}
 
     in_prod = is_production_environment()

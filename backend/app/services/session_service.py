@@ -637,7 +637,7 @@ async def delete_session_atomic(
         return False
     if candidate_id is not None and sess_obj.candidate_id != candidate_id:
         raise UnauthorizedSessionError(
-            f"Candidate {candidate_id} is unauthorized for session {session_id}"
+            "Candidate is unauthorized for the requested session"
         )
 
     target_cid = candidate_id if candidate_id is not None else sess_obj.candidate_id

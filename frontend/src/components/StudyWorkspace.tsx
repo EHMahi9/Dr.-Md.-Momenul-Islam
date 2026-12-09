@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
@@ -83,11 +83,23 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
 
   // Admin state
   const [accounts, setAccounts] = useState<AdminAccountSummary[]>([]);
+  const [adminLimit] = useState(50);
+  const [adminOffset, setAdminOffset] = useState(0);
+  const [hasMoreAccounts, setHasMoreAccounts] = useState(false);
   const [adminNote, setAdminNote] = useState<string | null>(null);
   const [grantLoadingId, setGrantLoadingId] = useState<string | null>(null);
 
   // Developer diagnostics state
   const [devDiag, setDevDiag] = useState<DevDiagnostics | null>(null);
+
+  // Active ask request controller for unmount / profile change cleanup
+  const activeAskAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      activeAskAbortRef.current?.abort();
+    };
+  }, [profile]);
 
   useEffect(() => {
     if (prefillPrompt) {
@@ -98,6 +110,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
 
   useEffect(() => {
     if (!profile) {
+      activeAskAbortRef.current?.abort();
       setTurnResult(null);
       setAccounts([]);
       setDevDiag(null);
@@ -110,15 +123,18 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
         profile.remaining_free_turns <= 0,
     );
     if (profile.role === 'admin') {
-      fetchAdminAccounts()
-        .then((res) => setAccounts(res.accounts))
+      fetchAdminAccounts(adminLimit, adminOffset)
+        .then((res) => {
+          setAccounts(res.accounts);
+          setHasMoreAccounts(res.accounts.length === adminLimit);
+        })
         .catch((err) => setStudyError(err instanceof Error ? err.message : a.sessionLoadError));
     } else if (profile.role === 'developer') {
       fetchDevDiagnostics()
         .then((d) => setDevDiag(d))
         .catch((err) => setStudyError(err instanceof Error ? err.message : a.sessionLoadError));
     }
-  }, [profile, a.sessionLoadError]);
+  }, [profile, adminLimit, adminOffset, a.sessionLoadError]);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -141,14 +157,20 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   const handleStudyAsk = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!prompt.trim() || asking) return;
+    activeAskAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAskAbortRef.current = controller;
+
     setAsking(true);
     setStudyError(null);
     setQuotaBlocked(false);
     try {
-      const res = await askStudyQuestion(prompt.trim(), candidateAnswer);
+      const res = await askStudyQuestion(prompt.trim(), candidateAnswer, undefined, controller.signal);
+      if (controller.signal.aborted) return;
       setTurnResult(res);
       onProfileUpdate(res.quota);
     } catch (err) {
+      if (controller.signal.aborted) return;
       if (err instanceof QuotaExceededError) {
         setQuotaBlocked(true);
         if (err.quota) onProfileUpdate(err.quota);
@@ -156,7 +178,10 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
         setStudyError(err instanceof Error ? err.message : a.sessionLoadError);
       }
     } finally {
-      setAsking(false);
+      if (activeAskAbortRef.current === controller) {
+        activeAskAbortRef.current = null;
+        setAsking(false);
+      }
     }
   };
 
@@ -391,7 +416,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               {profile.role === 'learner' && (
                 <span className="px-2.5 py-0.5 rounded-full bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-200 border border-teal-200 dark:border-teal-800 text-xs font-semibold">
                   {profile.has_active_subscription
-                    ? s.subscribedBadge(a.planLabels[profile.plan_code] || profile.plan_code)
+                    ? s.subscribedBadge((profile.plan_code && a.planLabels[profile.plan_code]) || profile.plan_code || 'SUBSCRIBER')
                     : s.freeRemainingBadge(profile.remaining_free_turns, profile.free_turns_limit)}
                 </span>
               )}
@@ -460,7 +485,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                             </span>
                           </td>
                           <td className="p-3 text-stone-700 dark:text-slate-300">
-                            {a.planLabels[acc.plan_code] || acc.plan_code}
+                            {(acc.plan_code && a.planLabels[acc.plan_code]) || acc.plan_code || s.roleAccountTag}
                           </td>
                           <td className="p-3 font-mono text-stone-700 dark:text-slate-300">
                             {fmtNum(acc.free_turns_used)} / {fmtNum(acc.free_turns_limit)}
@@ -497,6 +522,27 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                   </tbody>
                 </table>
               </div>
+
+              {(adminOffset > 0 || hasMoreAccounts) && (
+                <div className="flex items-center justify-between pt-1 text-xs">
+                  <button
+                    type="button"
+                    disabled={adminOffset === 0}
+                    onClick={() => setAdminOffset((prev) => Math.max(0, prev - adminLimit))}
+                    className="px-3 py-1.5 rounded-lg border border-stone-200 dark:border-slate-700 bg-stone-50 dark:bg-slate-800 text-stone-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    ← {fmtNum(Math.max(1, adminOffset + 1))}–{fmtNum(adminOffset + accounts.length)}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasMoreAccounts}
+                    onClick={() => setAdminOffset((prev) => prev + adminLimit)}
+                    className="px-3 py-1.5 rounded-lg border border-stone-200 dark:border-slate-700 bg-stone-50 dark:bg-slate-800 text-stone-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    {fmtNum(adminOffset + accounts.length + 1)}+ →
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

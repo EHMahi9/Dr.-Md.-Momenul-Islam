@@ -193,6 +193,7 @@ async def run_bounded_retrieval(
     top_k: int = 5,
     timeout_sec: float = RETRIEVAL_TIMEOUT_SEC,
     client_ip: Optional[str] = None,
+    surgical: bool = False,
 ):
     """
     Executes synchronous CPU-bound retrieval inside the bounded worker pool without blocking the
@@ -266,7 +267,12 @@ async def run_bounded_retrieval(
             slots.release()
 
         try:
-            cf_future = executor.submit(retrieval_service.retrieve, query, top_k=top_k)
+            target_fn = (
+                retrieval_service.retrieve_surgical
+                if surgical
+                else retrieval_service.retrieve
+            )
+            cf_future = executor.submit(target_fn, query, top_k=top_k)
             _active_cf_futures.add(cf_future)
         except BaseException:
             _release_once()
@@ -363,8 +369,14 @@ async def get_readiness_status(response: Response):
     from app.core.database import async_session_factory
     
     data_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data"))
-    manifest_p = os.path.join(data_dir, "dr_momenul_surgical_corpus_manifest.json")
-    embeddings_p = os.path.join(data_dir, "dr_momenul_surgical_embeddings.npy")
+    manifest_p = os.path.abspath(
+        settings.SURGICAL_CORPUS_MANIFEST_PATH
+        or os.path.join(data_dir, "dr_momenul_surgical_corpus_manifest.json")
+    )
+    embeddings_p = os.path.abspath(
+        settings.SURGICAL_EMBEDDINGS_PATH
+        or os.path.join(data_dir, "dr_momenul_surgical_embeddings.npy")
+    )
     nhs_manifest_p = os.path.abspath(
         os.environ.get("CORPUS_MANIFEST_PATH") or settings.ACTIVE_CORPUS_MANIFEST_PATH
     )

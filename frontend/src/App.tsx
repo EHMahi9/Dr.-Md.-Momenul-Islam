@@ -233,6 +233,16 @@ export const App: React.FC = () => {
     setIsLoading(false);
   };
 
+  const handleSelectMode = (mode: ProductMode) => {
+    if (mode === 'viva') {
+      conversationEpochRef.current += 1;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+      setIsLoading(false);
+    }
+    setProductMode(mode);
+  };
+
   const handleSendMessage = async (
     text: string,
     preferredLang: string = responseLang,
@@ -382,11 +392,11 @@ export const App: React.FC = () => {
         uiLang={uiLang}
         onCloseMobile={() => setSidebarOpen(false)}
         productMode={productMode}
-        onSelectMode={(mode) => setProductMode(mode)}
+        onSelectMode={handleSelectMode}
         onNewQuestion={handleResetConversation}
         onTriggerScenario={handleTriggerScenario}
         onSelectStudyTopic={(promptText) => {
-          setProductMode('viva');
+          handleSelectMode('viva');
           setStudyPrefillPrompt(promptText);
         }}
         recentPrompts={recentPrompts}
