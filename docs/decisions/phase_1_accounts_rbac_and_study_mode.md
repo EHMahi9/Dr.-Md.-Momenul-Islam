@@ -31,3 +31,22 @@
 ## 4. Retention & Explicit Deletion (PR-05)
 - `DELETE /api/v1/sessions/{session_id}` enables immediate candidate-owned cascade deletion of viva sessions, turns, and evaluations via `delete_session_atomic`, complementing background expired-session purge (`purge_expired_sessions_atomic`).
 - Alembic baseline advanced to `0003_accounts_rbac_study` (`accounts`, `study_entitlements`, `study_usage_ledger`, `admin_audit_logs`, `revoked_tokens`, `candidates.account_id`).
+
+### Google learner sign-in
+
+Google OpenID Connect is optional for Study. New Google learners receive the
+same five trial turns as password registrants. Google subjects identify accounts.
+An existing email prompts password sign-in and requires a separately approved
+linking flow. Health Info stays free, with no account or Study quota requirement.
+
+The browser navigates directly to the API for authorization and callback.
+Only those navigations use the short-lived first-party transaction cookie.
+The callback returns a 60-second single-use code in the frontend URL fragment.
+Configure the exact API callback in Google and allow the frontend origin in
+both OAuth settings and API CORS. For local Vite proxying, use
+`http://localhost:5173/api/v1/auth/google/callback`. For production, use the
+HTTPS API origin with that same path. Rotating the tunnel requires updating
+both the API configuration and Google registration. Suppress query-string
+logging for the callback at any ingress. Upgrade to `0004_google_oauth`
+before enabling the provider. Load the ignored root `.env` into the local
+backend process environment and leave the Vite API base unset to use its proxy.

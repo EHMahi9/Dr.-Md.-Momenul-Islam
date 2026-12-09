@@ -515,8 +515,35 @@ def _check_validator(validator_key: str, sqltext: Optional[str]) -> bool:
     return False
 
 
+GOOGLE_REVISION = "0004_google_oauth"
+_GOOGLE_HANDOFF_TABLE = ExpectedTableSpec(
+    name="google_oauth_handoffs",
+    pk_columns=("code_hash",),
+    pg_pk_name="google_oauth_handoffs_pkey",
+    columns=(
+        ExpectedColumnSpec("code_hash", "string", nullable=False, length=64),
+        ExpectedColumnSpec("account_id", "string", nullable=False, length=36),
+        ExpectedColumnSpec("expires_at", "datetime_tz", nullable=False),
+        ExpectedColumnSpec("created_at", "datetime_tz", nullable=False),
+    ),
+    fks=(ExpectedFKSpec(
+        ("account_id",), "accounts", ("id",), "CASCADE", "google_oauth_handoffs_account_id_fkey",
+    ),),
+    indexes=(ExpectedIndexSpec("ix_google_oauth_handoffs_expires_at", ("expires_at",), False),),
+)
+
+
 def _schema_tables_for_revision(target_revision: Optional[str]) -> tuple[ExpectedTableSpec, ...]:
-    if target_revision is None or target_revision == BASELINE_REVISION:
+    if target_revision is None or target_revision == GOOGLE_REVISION:
+        return tuple(
+            replace(
+                table,
+                columns=table.columns + (ExpectedColumnSpec("google_sub", "string", True, 255),),
+                indexes=table.indexes + (ExpectedIndexSpec("ix_accounts_google_sub", ("google_sub",), True),),
+            ) if table.name == "accounts" else table
+            for table in EXPECTED_SCHEMA_TABLES
+        ) + (_GOOGLE_HANDOFF_TABLE,)
+    if target_revision == BASELINE_REVISION:
         return EXPECTED_SCHEMA_TABLES
     if target_revision == RETENTION_REVISION:
         return _RETENTION_SCHEMA_TABLES
@@ -555,7 +582,7 @@ def collect_schema_invariant_errors(
     Returns an empty list when all invariants hold, otherwise concrete mismatch reasons.
     Never performs DDL or mutating queries.
     """
-    table_specs = tuple(expected_tables) if expected_tables is not None else EXPECTED_SCHEMA_TABLES
+    table_specs = tuple(expected_tables) if expected_tables is not None else _schema_tables_for_revision(GOOGLE_REVISION)
     inspector = inspect(sync_conn)
     dialect_name = sync_conn.dialect.name
     errors: list[str] = []

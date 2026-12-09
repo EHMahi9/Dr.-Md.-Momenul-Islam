@@ -27,6 +27,9 @@ import {
   fetchDevDiagnostics,
   grantAdminEntitlement,
   loginStudyAccount,
+  fetchGoogleStatus,
+  googleSignInUrl,
+  rememberGoogleLocale,
   registerStudyAccount,
 } from '../services/studyApi';
 import {
@@ -63,6 +66,20 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
 }) => {
   const s = STUDY_STRINGS[uiLang];
   const a = ACCOUNT_STRINGS[uiLang];
+  const [googleEnabled, setGoogleEnabled] = useState(false);
+  const showGoogle = !authLoading && !profile;
+  useEffect(() => {
+    if (!showGoogle) {
+      setGoogleEnabled(false);
+      return;
+    }
+    let active = true;
+    void fetchGoogleStatus().then((enabled) => {
+      if (active) setGoogleEnabled(enabled);
+    });
+    return () => { active = false; };
+  }, [showGoogle]);
+
   const locale = uiLang === 'bn' ? 'bn-BD' : 'en-US';
   const fmtNum = (n: number) => new Intl.NumberFormat(locale).format(n);
 
@@ -401,6 +418,16 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               <span>{authMode === 'register' ? s.registerBtn : s.signInBtn}</span>
             </button>
           </form>
+            {googleEnabled && (
+              <a
+                href={googleSignInUrl('/study')}
+                onClick={() => rememberGoogleLocale(uiLang)}
+                referrerPolicy="no-referrer"
+                className="mt-3 block w-full rounded-xl border border-stone-300 px-3 py-2 text-center text-sm font-semibold hover:bg-stone-100 dark:border-slate-600 dark:hover:bg-slate-800"
+              >
+                {a.googleAction}
+              </a>
+            )}
         </div>
       ) : (
         /* Signed-In Workspace */

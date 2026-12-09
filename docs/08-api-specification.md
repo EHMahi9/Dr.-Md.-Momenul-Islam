@@ -426,11 +426,25 @@ This policy documents RC behavior; it does not authorize production promotion or
 
 | Attribute | Status |
 |---|---|
-| Authentication mechanism | **TO BE DECIDED** |
-| Current prototype behavior | Anonymous queries accepted |
-| Future possibility | May add authentication if requirements justify it |
+| Health Info | Anonymous and signed-in queries accepted without a Study quota |
+| Study accounts | Bearer sessions issued after password sign-in or optional Google learner sign-in |
 
 Authentication must not be implemented merely because it is common in web applications. It must be justified by a documented requirement.
+
+
+Optional learner Google sign-in uses `/api/v1/auth/google`:
+
+- `GET /status` returns `{"enabled": boolean}`.
+- `GET /start?origin=...&next=...` accepts an allowlisted frontend origin
+  and exact return path (`/` or `/study`) and redirects to Google.
+- `GET /callback` validates the transaction cookie and Google identity, then
+  redirects with `#google_handoff=...` or a fixed `#google_error=...`.
+  Untrusted transactions receive a local error response.
+- `POST /session` accepts `{"code": "..."}` from an allowed Origin and
+  exchanges it once for the bearer session. Auth profiles include
+  `has_password`. Health Info queries require no session or Study quota.
+
+All four routes send `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
 
 ---
 

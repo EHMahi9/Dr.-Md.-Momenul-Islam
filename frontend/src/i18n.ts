@@ -443,6 +443,11 @@ export const ACTIVE_NHS_TOPICS_LOCALIZED: Array<{ en: string; bn: string }> = [
 export const ACTIVE_NHS_TOPICS: string[] = ACTIVE_NHS_TOPICS_LOCALIZED.map((t) => t.en);
 
 export const ACCOUNT_STRINGS: Record<UiLang, {
+  googleAction: string;
+  googleSigningIn: string;
+  googleCancelled: string;
+  googleFailed: string;
+  googleConflict: string;
   signIn: string;
   createAccount: string;
   accountBtn: string;
@@ -466,6 +471,11 @@ export const ACCOUNT_STRINGS: Record<UiLang, {
   accountDetails: string;
 }> = {
   en: {
+    googleAction: 'Continue with Google',
+    googleSigningIn: 'Signing in with Google…',
+    googleCancelled: 'Google sign-in was cancelled.',
+    googleFailed: 'Google sign-in failed or expired. Please try again.',
+    googleConflict: 'This email is already registered. Sign in with your existing password.',
     signIn: 'Sign In',
     createAccount: 'Create Free Account',
     accountBtn: 'Account',
@@ -498,6 +508,11 @@ export const ACCOUNT_STRINGS: Record<UiLang, {
     accountDetails: 'Account & Security',
   },
   bn: {
+    googleAction: 'Google দিয়ে চালিয়ে যান',
+    googleSigningIn: 'Google দিয়ে সাইন ইন করা হচ্ছে…',
+    googleCancelled: 'Google সাইন ইন বাতিল হয়েছে।',
+    googleFailed: 'Google সাইন ইন ব্যর্থ হয়েছে বা মেয়াদ শেষ হয়েছে। আবার চেষ্টা করুন।',
+    googleConflict: 'এই ইমেইল ইতিমধ্যে নিবন্ধিত। আপনার বর্তমান পাসওয়ার্ড দিয়ে সাইন ইন করুন।',
     signIn: 'সাইন ইন',
     createAccount: 'ফ্রি অ্যাকাউন্ট তৈরি করুন',
     accountBtn: 'অ্যাকাউন্ট',

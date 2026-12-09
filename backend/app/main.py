@@ -534,13 +534,20 @@ class SlidingWindowRateLimitMiddleware:
             ),
         }
 
+        for endpoint in ("start", "callback", "session"):
+            self.auth_limits[f"{settings.API_V1_PREFIX}/auth/google/{endpoint}"] = (
+                f"auth_google_{endpoint}", auth_login_max_requests,
+            )
+
     def _evaluate_request(self, scope: Scope) -> Tuple[bool, int, int, int]:
         path = scope.get("path", "")
         trusted_nets = self.limiter.trusted_proxy_networks or self.limiter.trusted_proxies
         client_ip = _resolve_client_identity_ip(scope, trusted_nets)
 
         auth_limit = self.auth_limits.get(path)
-        if scope.get("method") == "POST" and auth_limit is not None:
+        if auth_limit is not None and (scope.get("method") == "POST" or (
+            scope.get("method") == "GET" and "/auth/google/" in path
+        )):
             bucket, limit = auth_limit
             allowed, rem, retry = self.limiter.check_and_record((bucket, client_ip), limit)
             return allowed, limit, rem, retry
@@ -719,6 +726,21 @@ class SanitizedInternalErrorMiddleware:
                     content={"detail": "INTERNAL_SERVER_ERROR: An unexpected internal error occurred."},
                 )
             await resp(scope, receive, send)
+
+
+class GoogleOAuthAccessLogFilter(logging.Filter):
+    """Keep OAuth callback parameters out of Uvicorn access records."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            path = args[2].split("?", 1)[0]
+            if path.startswith(f"{settings.API_V1_PREFIX}/auth/google/"):
+                record.args = (*args[:2], path, *args[3:])
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(GoogleOAuthAccessLogFilter())
 
 
 class SecurityHeadersMiddleware:
@@ -1054,10 +1076,12 @@ def create_app(
     app_instance.include_router(api_router, prefix=settings.API_V1_PREFIX)
 
     from app.api.auth_routes import router as auth_router
+    from app.api.google_oauth import router as google_oauth_router
     from app.api.role_routes import admin_router, dev_router
     from app.api.study_routes import router as study_router
 
     app_instance.include_router(auth_router, prefix=settings.API_V1_PREFIX)
+    app_instance.include_router(google_oauth_router, prefix=settings.API_V1_PREFIX)
     app_instance.include_router(study_router, prefix=settings.API_V1_PREFIX)
     app_instance.include_router(admin_router, prefix=settings.API_V1_PREFIX)
     app_instance.include_router(dev_router, prefix=settings.API_V1_PREFIX)

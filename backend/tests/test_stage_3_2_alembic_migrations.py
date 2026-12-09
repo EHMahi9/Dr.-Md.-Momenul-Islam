@@ -55,7 +55,7 @@ from app.core.database import (
     init_db,
 )
 from app.core.migrations import (
-    BASELINE_REVISION,
+    GOOGLE_REVISION,
     collect_schema_invariant_errors,
     get_alembic_config,
     stamp_verified_brownfield_database,
@@ -181,7 +181,7 @@ async def test_alembic_upgrade_check_downgrade_roundtrip_and_prod_startup_on_liv
                     errors = await conn.run_sync(collect_schema_invariant_errors)
                     assert errors == []
                     rev = await conn.run_sync(verify_production_schema)
-                    assert rev == BASELINE_REVISION
+                    assert rev == GOOGLE_REVISION
 
                     uq_name = (
                         await conn.execute(
@@ -341,7 +341,7 @@ async def test_production_startup_fail_closed_matrix_missing_behind_empty_and_da
                 async with eng.begin() as conn:
                     await conn.execute(
                         text("INSERT INTO alembic_version (version_num) VALUES (:rev)"),
-                        {"rev": BASELINE_REVISION},
+                        {"rev": GOOGLE_REVISION},
                     )
                     await conn.execute(
                         text("ALTER TABLE evaluations DROP CONSTRAINT chk_evaluation_score_bounds")
@@ -492,7 +492,7 @@ async def test_brownfield_conservative_verification_stamp_and_refusal_matrix():
             assert st.returncode == 0, f"stderr={st.stderr}\nstdout={st.stdout}"
             st_json = json.loads(st.stdout)
             assert st_json["stamped"] is True
-            assert st_json["post_verify_revision"] == BASELINE_REVISION
+            assert st_json["post_verify_revision"] == GOOGLE_REVISION
 
             chk = subprocess.run(
                 [sys.executable, "-m", "alembic", "-c", "alembic.ini", "check"],
@@ -868,7 +868,7 @@ async def test_populated_0001_to_0002_upgrade_and_legacy_0001_brownfield_adoptio
                 timeout=30,
             )
             assert vp.returncode == 0, vp.stderr
-            assert json.loads(vp.stdout)["revision"] == BASELINE_REVISION
+            assert json.loads(vp.stdout)["revision"] == GOOGLE_REVISION
 
             async with _open_tls_pg_engine(tls_url, pki["ca_crt"]) as (eng, _):
                 async with eng.connect() as conn:
@@ -944,7 +944,7 @@ async def test_populated_0001_to_0002_upgrade_and_legacy_0001_brownfield_adoptio
                 timeout=30,
             )
             assert vp2.returncode == 0, vp2.stderr
-            assert json.loads(vp2.stdout)["revision"] == BASELINE_REVISION
+            assert json.loads(vp2.stdout)["revision"] == GOOGLE_REVISION
 
             chk = subprocess.run(
                 [sys.executable, "-m", "alembic", "-c", "alembic.ini", "check"],

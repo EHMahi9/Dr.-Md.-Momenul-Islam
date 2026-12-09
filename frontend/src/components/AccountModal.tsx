@@ -16,6 +16,9 @@ import { ACCOUNT_STRINGS, STUDY_STRINGS, UiLang } from '../i18n';
 import {
   changeStudyPassword,
   loginStudyAccount,
+  fetchGoogleStatus,
+  googleSignInUrl,
+  rememberGoogleLocale,
   registerStudyAccount,
 } from '../services/studyApi';
 
@@ -24,6 +27,7 @@ interface AccountModalProps {
   onClose: () => void;
   uiLang: UiLang;
   profile: StudyQuotaStatus | null;
+  googleNext: '/' | '/study';
   onAuthSuccess: (profile: StudyQuotaStatus) => void;
   onLogout: () => Promise<void>;
 }
@@ -33,10 +37,25 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   onClose,
   uiLang,
   profile,
+  googleNext,
   onAuthSuccess,
   onLogout,
 }) => {
   const a = ACCOUNT_STRINGS[uiLang];
+  const [googleEnabled, setGoogleEnabled] = useState(false);
+  const showGoogle = isOpen && !profile;
+  useEffect(() => {
+    if (!showGoogle) {
+      setGoogleEnabled(false);
+      return;
+    }
+    let active = true;
+    void fetchGoogleStatus().then((enabled) => {
+      if (active) setGoogleEnabled(enabled);
+    });
+    return () => { active = false; };
+  }, [showGoogle]);
+
   const s = STUDY_STRINGS[uiLang];
 
   const [mode, setMode] = useState<'login' | 'register'>('login');
@@ -252,6 +271,16 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                 {busy && <Loader2 className="w-4 h-4 animate-spin" />}
                 <span>{mode === 'register' ? s.registerBtn : s.signInBtn}</span>
               </button>
+              {googleEnabled && (
+                <a
+                  href={googleSignInUrl(googleNext)}
+                  onClick={() => rememberGoogleLocale(uiLang)}
+                  referrerPolicy="no-referrer"
+                  className="mt-3 block w-full rounded-xl border border-stone-300 px-3 py-2 text-center text-sm font-semibold hover:bg-stone-100 dark:border-slate-600 dark:hover:bg-slate-800"
+                >
+                  {a.googleAction}
+                </a>
+              )}
             </form>
           ) : (
             <div className="space-y-4">
@@ -280,46 +309,48 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                 )}
               </div>
 
-              <form onSubmit={handlePasswordChange} className="space-y-2.5 border-t border-stone-200 dark:border-slate-800 pt-3.5">
-                <div className="text-xs font-semibold text-stone-800 dark:text-slate-200 flex items-center gap-1.5">
-                  <KeyRound className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-                  <span>{a.changePassword}</span>
-                </div>
-                <input
-                  type="password"
-                  required
-                  value={curPass}
-                  onChange={(e) => setCurPass(e.target.value)}
-                  placeholder={a.currentPasswordPlaceholder}
-                  className="w-full px-3 py-2 rounded-xl border border-stone-300 dark:border-slate-600 bg-white dark:bg-slate-950 text-sm text-stone-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
-                />
-                <div className="relative">
+              {profile.has_password !== false && (
+                <form onSubmit={handlePasswordChange} className="space-y-2.5 border-t border-stone-200 dark:border-slate-800 pt-3.5">
+                  <div className="text-xs font-semibold text-stone-800 dark:text-slate-200 flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                    <span>{a.changePassword}</span>
+                  </div>
                   <input
-                    type={showNewPass ? 'text' : 'password'}
+                    type="password"
                     required
-                    minLength={8}
-                    value={newPass}
-                    onChange={(e) => setNewPass(e.target.value)}
-                    placeholder={a.newPasswordPlaceholder}
-                    className="w-full px-3 py-2 pr-10 rounded-xl border border-stone-300 dark:border-slate-600 bg-white dark:bg-slate-950 text-sm text-stone-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                    value={curPass}
+                    onChange={(e) => setCurPass(e.target.value)}
+                    placeholder={a.currentPasswordPlaceholder}
+                    className="w-full px-3 py-2 rounded-xl border border-stone-300 dark:border-slate-600 bg-white dark:bg-slate-950 text-sm text-stone-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
                   />
+                  <div className="relative">
+                    <input
+                      type={showNewPass ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      value={newPass}
+                      onChange={(e) => setNewPass(e.target.value)}
+                      placeholder={a.newPasswordPlaceholder}
+                      className="w-full px-3 py-2 pr-10 rounded-xl border border-stone-300 dark:border-slate-600 bg-white dark:bg-slate-950 text-sm text-stone-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPass((p) => !p)}
+                      aria-label={showNewPass ? a.hidePassword : a.showPassword}
+                      className="absolute inset-y-0 right-2 flex items-center text-stone-500 hover:text-stone-800 dark:text-slate-400 dark:hover:text-white"
+                    >
+                      {showNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                   <button
-                    type="button"
-                    onClick={() => setShowNewPass((p) => !p)}
-                    aria-label={showNewPass ? a.hidePassword : a.showPassword}
-                    className="absolute inset-y-0 right-2 flex items-center text-stone-500 hover:text-stone-800 dark:text-slate-400 dark:hover:text-white"
+                    type="submit"
+                    disabled={busy}
+                    className="w-full py-2 px-3 rounded-xl border border-stone-300 dark:border-slate-600 bg-stone-50 dark:bg-slate-800 hover:bg-stone-100 dark:hover:bg-slate-700 text-xs font-semibold text-stone-800 dark:text-slate-100 transition-colors"
                   >
-                    {showNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    {a.updatePasswordBtn}
                   </button>
-                </div>
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="w-full py-2 px-3 rounded-xl border border-stone-300 dark:border-slate-600 bg-stone-50 dark:bg-slate-800 hover:bg-stone-100 dark:hover:bg-slate-700 text-xs font-semibold text-stone-800 dark:text-slate-100 transition-colors"
-                >
-                  {a.updatePasswordBtn}
-                </button>
-              </form>
+                </form>
+              )}
 
               <button
                 type="button"

@@ -20,6 +20,8 @@ import {
   fetchStudyMe,
   getStudyToken,
   logoutStudyAccount,
+  redeemGoogleHandoff,
+  takeGoogleLocale,
 } from './services/studyApi';
 import { VoiceHealth, clearVoiceCache, fetchVoiceHealth, stopAllVoiceAudio } from './services/voiceClient';
 import {
@@ -68,12 +70,23 @@ const LANDING_EXAMPLES_BN = [
   },
 ];
 
+// Clear the callback fragment before the app renders or starts any requests.
+const googleOutcome = new URLSearchParams(window.location.hash.slice(1));
+const googleCode = googleOutcome.get('google_handoff');
+const googleCallbackError = googleOutcome.get('google_error');
+const hasGoogleOutcome = googleOutcome.has('google_handoff') || googleOutcome.has('google_error');
+if (hasGoogleOutcome) {
+  window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+}
+const googleLocale = hasGoogleOutcome ? takeGoogleLocale() : null;
+let googleRedemption: Promise<StudyQuotaStatus> | undefined;
+
 export const App: React.FC = () => {
   const [messages, setMessages] = useState<Message[]>([]);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [voiceHealth, setVoiceHealth] = useState<VoiceHealth | null>(null);
   const [isLoading, setIsLoading] = useState(false);
-  const [responseLang, setResponseLang] = useState<'auto' | 'bn' | 'en'>('auto');
+  const [responseLang, setResponseLang] = useState<'auto' | 'bn' | 'en'>(googleLocale ?? 'auto');
   const [currentContextState, setCurrentContextState] = useState<ConversationContextState | null>(null);
   const [recentPrompts, setRecentPrompts] = useState<string[]>([]);
   const [error, setError] = useState<UiErrorState | null>(null);
@@ -85,15 +98,17 @@ export const App: React.FC = () => {
     if (typeof window === 'undefined') return 'light';
     return window.localStorage.getItem('drmomenul_theme') === 'dark' ? 'dark' : 'light';
   });
-  const [productMode, setProductMode] = useState<ProductMode>('health');
+  const [productMode, setProductMode] = useState<ProductMode>(() => window.location.pathname === '/study' ? 'viva' : 'health');
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(true);
   const [voiceModalOpen, setVoiceModalOpen] = useState<boolean>(false);
   const [specsModalOpen, setSpecsModalOpen] = useState<boolean>(false);
 
   // Global authentication state (Option B1: shared across Health Info and Surgical Study)
   const [profile, setProfile] = useState<StudyQuotaStatus | null>(null);
-  const [authLoading, setAuthLoading] = useState<boolean>(() => Boolean(getStudyToken()));
+  const [authLoading, setAuthLoading] = useState<boolean>(() => Boolean(googleCode || getStudyToken()));
   const [sessionError, setSessionError] = useState<string | null>(null);
+  const [googleError, setGoogleError] = useState(googleCallbackError);
+  const [googlePending, setGooglePending] = useState(Boolean(googleCode));
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [studyPrefillPrompt, setStudyPrefillPrompt] = useState<string | null>(null);
@@ -130,9 +145,28 @@ export const App: React.FC = () => {
       });
   }, [accStr.sessionLoadError]);
 
+  const bootSession = useRef(loadSession);
   useEffect(() => {
-    loadSession();
-  }, [loadSession]);
+    if (!googleCode) {
+      bootSession.current();
+      return;
+    }
+
+    let active = true;
+    googleRedemption ??= redeemGoogleHandoff(googleCode);
+    void googleRedemption.then((result) => {
+      if (!active) return;
+      setProfile(result);
+      setAuthLoading(false);
+    }).catch(() => {
+      if (!active) return;
+      setGoogleError('failed');
+      bootSession.current();
+    }).finally(() => {
+      if (active) setGooglePending(false);
+    });
+    return () => { active = false; };
+  }, []);
 
   const handleGlobalLogout = async () => {
     const res = await logoutStudyAccount();
@@ -437,6 +471,16 @@ export const App: React.FC = () => {
               productMode === 'viva' ? 'max-w-5xl' : 'max-w-3xl'
             } w-full mx-auto px-4 sm:px-6 py-6 min-h-full flex flex-col`}
           >
+            {googlePending && <div role="status">{accStr.googleSigningIn}</div>}
+            {googleError && (
+              <div role="alert" className="mb-3 rounded-xl border border-amber-300 p-3 text-sm">
+                {googleError === 'cancelled' ? accStr.googleCancelled
+                  : googleError === 'email_conflict' ? accStr.googleConflict : accStr.googleFailed}
+                <button type="button" className="ms-3 underline" onClick={() => setGoogleError(null)}>
+                  {accStr.closeModal}
+                </button>
+              </div>
+            )}
             {authNotice && (
               <div className="mb-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 p-3 rounded-xl flex items-center justify-between gap-3 text-xs">
                 <span>{authNotice}</span>
@@ -561,7 +605,8 @@ export const App: React.FC = () => {
       </div>
 
       <AccountModal
-        isOpen={authModalOpen}
+        isOpen={authModalOpen && !googlePending}
+        googleNext={productMode === 'viva' ? '/study' : '/'}
         onClose={() => setAuthModalOpen(false)}
         uiLang={uiLang}
         profile={profile}

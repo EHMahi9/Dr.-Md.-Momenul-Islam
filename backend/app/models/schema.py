@@ -115,11 +115,15 @@ class NonceLedger(Base):
     )
 
 
+GOOGLE_ONLY_PASSWORD = "!google-only"
+
+
 class Account(Base):
     __tablename__ = "accounts"
     id = Column(String(36), nullable=False, default=lambda: str(uuid.uuid4()))
     email = Column(String(255), nullable=False)
     password_hash = Column(String(255), nullable=False)
+    google_sub = Column(String(255), nullable=True, unique=True, index=True)
     role = Column(String(32), nullable=False, server_default='learner', default='learner')
     status = Column(String(32), nullable=False, server_default='ACTIVE', default='ACTIVE')
     token_version = Column(Integer, nullable=False, server_default='1', default=1)
@@ -129,6 +133,19 @@ class Account(Base):
         PrimaryKeyConstraint("id", name="accounts_pkey"),
         UniqueConstraint('email', name="uq_accounts_email"),
     )
+
+
+    @property
+    def has_password(self) -> bool:
+        return self.password_hash != GOOGLE_ONLY_PASSWORD
+
+
+class GoogleOAuthHandoff(Base):
+    __tablename__ = "google_oauth_handoffs"
+    code_hash = Column(String(64), primary_key=True)
+    account_id = Column(String(36), ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), nullable=False)
 
 
 class StudyEntitlement(Base):

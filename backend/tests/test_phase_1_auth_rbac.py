@@ -22,7 +22,7 @@ from app.core.auth import (
     get_role_secret, hash_password, require_study_learner, validate_startup_secrets, verify_password, verify_role_token,
 )
 from app.core.database import attach_sqlite_foreign_key_listener, get_db
-from app.core.migrations import BASELINE_REVISION, collect_schema_invariant_errors
+from app.core.migrations import GOOGLE_REVISION, collect_schema_invariant_errors
 from app.models.schema import (
     Account, AdminAuditLog, Base, Candidate, CandidateSession, CandidateTurn, RevokedToken,
 )
@@ -96,7 +96,7 @@ def test_registration_and_me(app_client):
         "account_id": profile["account_id"], "email": "student@example.test",
         "role": "learner", "status": "ACTIVE", "plan_code": "FREE_TRIAL",
         "free_turns_limit": 5, "free_turns_used": 0, "remaining_free_turns": 5,
-        "has_active_subscription": False,
+        "has_active_subscription": False, "has_password": True,
     }
     assert result["token_type"] == "bearer"
     assert client.get("/auth/me", headers=bearer(result)).json() == profile
@@ -220,7 +220,7 @@ def test_diagnostics_expose_only_counts(app_client, monkeypatch):
     assert response.status_code == 200
     data = response.json()
     assert set(data) == {"schema_revision", "retrieval", "table_counts"}
-    assert data["schema_revision"] == BASELINE_REVISION
+    assert data["schema_revision"] == GOOGLE_REVISION
     assert data["table_counts"]["candidate_turns"] == 1
     assert data["retrieval"] == {"loaded": True, "chunk_count": 1, "source_count": 1}
     for secret in (marker, "private-source-id", "@example.test", learner["access_token"], claims["sub"]):

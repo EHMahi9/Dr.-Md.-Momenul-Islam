@@ -93,6 +93,7 @@ def account_profile(account: Account, entitlement: StudyEntitlement | None) -> d
         "free_turns_limit": limit, "free_turns_used": used,
         "remaining_free_turns": max(0, limit - used),
         "has_active_subscription": active_subscription,
+        "has_password": account.has_password,
     }
 
 
@@ -137,9 +138,9 @@ async def register(credentials: RegisterCredentials, db: DB) -> dict:
 async def login(credentials: Credentials, db: DB) -> dict:
     account = await db.scalar(select(Account).where(Account.email == credentials.email))
     valid = await run_in_threadpool(
-        verify_password, credentials.password, account.password_hash if account else _DUMMY_PASSWORD_HASH,
+        verify_password, credentials.password, account.password_hash if account and account.has_password else _DUMMY_PASSWORD_HASH,
     )
-    if not valid or account is None or account.status != "ACTIVE":
+    if not valid or account is None or not account.has_password or account.status != "ACTIVE":
         raise HTTPException(401, "Invalid email or password")
     return await account_token_response(db, account)
 
@@ -156,7 +157,9 @@ async def account_token_response(db: AsyncSession, account: Account) -> dict:
 @router.post("/change-password")
 async def change_password(credentials: ChangePasswordCredentials, principal: Principal, db: DB) -> dict:
     account, _ = principal
-    if not await run_in_threadpool(verify_password, credentials.current_password, account.password_hash):
+    if not account.has_password or not await run_in_threadpool(
+        verify_password, credentials.current_password, account.password_hash,
+    ):
         raise HTTPException(401, "Invalid current password")
     password_hash = await run_in_threadpool(hash_password, credentials.new_password)
     # Guard against concurrent password resets, role changes and deactivation.

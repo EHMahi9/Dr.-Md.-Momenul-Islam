@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 
 from app.api.auth_routes import DB, account_profile, find_entitlement
 from app.core.auth import require_admin, require_developer
-from app.core.migrations import BASELINE_REVISION
+from app.core.migrations import GOOGLE_REVISION
 from app.models.schema import Account, AdminAuditLog, Base, StudyEntitlement
 
 admin_router = APIRouter(prefix="/admin", tags=["admin"])
@@ -80,7 +80,7 @@ async def diagnostics(_: Developer, db: DB) -> dict:
     retrieval = getattr(module, "_retrieval_service_instance", None)
     chunks = getattr(retrieval, "chunks", ())
     return {
-        "schema_revision": BASELINE_REVISION,
+        "schema_revision": GOOGLE_REVISION,
         "retrieval": {
             "loaded": retrieval is not None,
             "chunk_count": retrieval.get_chunk_count() if retrieval is not None else 0,

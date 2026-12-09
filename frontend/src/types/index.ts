@@ -263,6 +263,7 @@ export type ProductMode = 'health' | 'viva';
 export type UserRole = 'learner' | 'admin' | 'developer';
 
 export interface StudyQuotaStatus {
+  has_password?: boolean;
   account_id: string;
   email: string;
   role: UserRole;

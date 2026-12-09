@@ -215,3 +215,57 @@ export async function grantAdminEntitlement(payload: {
 export async function fetchDevDiagnostics(): Promise<DevDiagnostics> {
   return studyFetch<DevDiagnostics>('/dev/diagnostics');
 }
+
+export async function fetchGoogleStatus(): Promise<boolean> {
+  try {
+    const response = await fetch(`${API_BASE}/auth/google/status`, {
+      credentials: 'omit',
+      signal: AbortSignal.timeout(8000),
+    });
+    return response.ok && (await response.json()).enabled === true;
+  } catch {
+    return false;
+  }
+}
+
+const GOOGLE_LOCALE_KEY = 'drmomenul_google_locale';
+
+export function rememberGoogleLocale(locale: 'en' | 'bn'): void {
+  try {
+    window.sessionStorage.setItem(GOOGLE_LOCALE_KEY, locale);
+  } catch {
+    // Sign-in still works with storage disabled.
+  }
+}
+
+export function takeGoogleLocale(): 'en' | 'bn' | null {
+  try {
+    const locale = window.sessionStorage.getItem(GOOGLE_LOCALE_KEY);
+    window.sessionStorage.removeItem(GOOGLE_LOCALE_KEY);
+    return locale === 'en' || locale === 'bn' ? locale : null;
+  } catch {
+    return null;
+  }
+}
+
+export function googleSignInUrl(next: '/' | '/study'): string {
+  const query = new URLSearchParams({ origin: window.location.origin, next });
+  return `${API_BASE}/auth/google/start?${query}`;
+}
+
+export async function redeemGoogleHandoff(code: string): Promise<StudyQuotaStatus> {
+  const response = await fetch(`${API_BASE}/auth/google/session`, {
+    method: 'POST',
+    credentials: 'omit',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) throw new StudyApiError('Google sign-in failed', response.status);
+  const session = await response.json();
+  if (typeof session.access_token !== 'string' || !session.access_token || !session.profile) {
+    throw new StudyApiError('Invalid sign-in response', 502);
+  }
+  setStudyToken(session.access_token);
+  return session.profile;
+}

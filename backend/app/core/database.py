@@ -441,6 +441,13 @@ def ensure_schema_upgrades(sync_conn) -> None:
     ))
 
 
+def ensure_sqlite_google_identity(sync_conn) -> None:
+    columns = inspect(sync_conn).get_columns("accounts")
+    if not any(column["name"] == "google_sub" for column in columns):
+        sync_conn.execute(text("ALTER TABLE accounts ADD COLUMN google_sub VARCHAR(255)"))
+    sync_conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_accounts_google_sub ON accounts (google_sub)"))
+
+
 async def init_db():
     if is_production_environment() or ENGINE_DB_CONFIG.is_production:
         try:
@@ -455,6 +462,8 @@ async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(ensure_schema_upgrades)
+        if conn.dialect.name == "sqlite":
+            await conn.run_sync(ensure_sqlite_google_identity)
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
     async with async_session_factory() as session:

@@ -882,3 +882,51 @@ def validate_b1_transaction_generation_policy() -> None:
             "B1_EXTERNAL_GENERATION_FORBIDDEN: External LLM generation is disabled under Option B1 "
             "(single transaction 100s idle-in-transaction / 120s lease ceiling); Option B2 transaction split required."
         )
+
+
+GOOGLE_CALLBACK_PATH = "/api/v1/auth/google/callback"
+
+
+def _google_origin(value: str, *, production: bool) -> bool:
+    try:
+        uri = urlsplit(value)
+        port = uri.port
+    except ValueError:
+        return False
+    if not uri.hostname or uri.username is not None or uri.password is not None:
+        return False
+    authority = uri.hostname + (f":{port}" if port else "")
+    if value != f"{uri.scheme}://{authority}" or any(c.isspace() or c in "\\%" for c in value):
+        return False
+    return uri.scheme == "https" or (
+        not production and uri.scheme == "http" and uri.hostname in {"localhost", "127.0.0.1"}
+    )
+
+
+@dataclass(frozen=True, repr=False)
+class GoogleOAuthConfig:
+    GOOGLE_OAUTH_CLIENT_ID: str
+    GOOGLE_OAUTH_CLIENT_SECRET: str
+    GOOGLE_OAUTH_REDIRECT_URI: str
+    GOOGLE_OAUTH_ALLOWED_ORIGINS: tuple[str, ...]
+
+    @property
+    def google_oauth_enabled(self) -> bool:
+        production = is_production_environment()
+        redirect = self.GOOGLE_OAUTH_REDIRECT_URI
+        return bool(
+            self.GOOGLE_OAUTH_CLIENT_ID and self.GOOGLE_OAUTH_CLIENT_SECRET
+            and redirect.endswith(GOOGLE_CALLBACK_PATH)
+            and _google_origin(redirect[:-len(GOOGLE_CALLBACK_PATH)], production=production)
+            and self.GOOGLE_OAUTH_ALLOWED_ORIGINS
+            and all(_google_origin(origin, production=production) for origin in self.GOOGLE_OAUTH_ALLOWED_ORIGINS)
+        )
+
+
+def get_google_oauth_config() -> GoogleOAuthConfig:
+    return GoogleOAuthConfig(
+        os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip(),
+        os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "").strip(),
+        os.getenv("GOOGLE_OAUTH_REDIRECT_URI", "").strip(),
+        tuple(part.strip() for part in os.getenv("GOOGLE_OAUTH_ALLOWED_ORIGINS", "").split(",") if part.strip()),
+    )
