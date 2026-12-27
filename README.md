@@ -1,290 +1,132 @@
-# Dr. Md. Momenul Islam
+# Dr. Md. Momenul Islam — Clinical Health Intelligence
 
-**A Bangladesh-focused Conversational, Evidence-Grounded Health Assistant (Research & Product Prototype)**
+**Two-tier, evidence-grounded bilingual Health Info & RBAC Surgical Study platform — built in memory of Dr. Md. Momenul Islam.**
 
 > [!WARNING]
 > **Research Prototype & Medical Disclaimer [NOT CLINICALLY VALIDATED]:**  
-> This system is an experimental software research and product prototype developed solely for technical, algorithmic, and conversational evaluation. It is **not** an AI doctor, is **not** a diagnostic engine, does **not** provide disease probability scores or clinical labels ("you probably have X"), does **not** prescribe treatments or medications, and is **not** a replacement for qualified clinicians. All emergency routing and clarification mechanisms are software engineering implementations and have **not** undergone clinical trials or regulatory medical validation.
+> This software is an educational and clinical-informatics research platform. It is **not** a licensed physician, diagnostic engine, or prescribing tool, and has **not** undergone clinical trials or regulatory medical approval. Red-flag triage routes are deterministic software heuristics; users experiencing severe symptoms should seek immediate emergency care.
 
 ---
 
-## 1. Product Purpose & Evolution
+## 1. Two-Tier Product Architecture
 
-The project has evolved from a controlled information retrieval benchmark into a **conversational, evidence-grounded health assistant prototype** designed for Bangladesh. It aims to bridge the gap between colloquial, multi-lingual, and often underspecified user queries (in English, Native Bengali বাংলা, Standard Banglish, and Abbreviated Banglish) and authoritative, verified clinical guidance from vetted sources.
+The platform strictly isolates **anonymous public health guidance** from **authenticated surgical study workflows** (different corpora, separate signing keys, isolated quotas):
 
-### Core Design Philosophy:
-- **Ask the Smallest Number of Useful Questions:** Rather than executing mechanical multi-turn interrogations, the system uses an **Adaptive Clarification Planner** to ask only high-utility questions needed for safe evidence retrieval.
-- **Evidence-Grounded, Non-Diagnostic Assistance:** The system gathers observable symptoms, organizes context, and retrieves trusted passages. It never assumes clinician authority or attempts autonomous diagnosis.
-- **Strict Provenance & Auditability:** Every retrieved chunk is cryptographically anchored (SHA-256) to its verified source document and section hierarchy.
-- **Honest Abstention & Safety First:** When a user presents out-of-corpus symptoms or critical red flags, the system suppresses irrelevant evidence cards, prioritizes emergency guidance, or abstains transparently.
+| Tier | Route | Access | Corpus | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| **Health Info** | `/` | Always free, anonymous | **119 chunks** from 14 NHS acute conditions (EN + বাংলা `nhs_bn_translations.json` + Banglish) | Conversational, evidence-grounded guidance with adaptive clarification (Phase 7C), honest abstention, and emergency escalation. |
+| **Study Mode & Viva** | `/study` | RBAC authenticated (`learner`, `admin`, `developer`) | **7,962 chunks** across **167 sources** (Dr. Md. Momenul Islam Ward Notes & Thesis + *Bailey & Love's Short Practice of Surgery* 28th Ed.) | Source-separated extractive synthesis, viva rubric self-assessment (`anatomical_accuracy`, `evidence_adherence`), and atomic quota ledger (`X-Idempotency-Key`). |
 
----
-
-## 2. Project Evolution
-
-| Stage | Focus Area | Description | Status |
-| :--- | :--- | :--- | :--- |
-| **Stage 1** | **Evidence Ingestion & Retrieval Research** | Controlled ingestion of NHS First Aid/acute topics with Hybrid-600 semantic windowing and SHA-256 provenance tracking. | **COMPLETED / VERIFIED** |
-| **Stage 2** | **Multilingual & Banglish Retrieval** | Development of Track A normalizer, keyword anchor mapping, cross-encoder reranking, and debiased dual-anchor scoring (**Candidate B** freeze). | **COMPLETED / VERIFIED** |
-| **Stage 3** | **Grounded Generation Architecture** | Implementation of `BaseLLMProvider`, deterministic `OutputValidator`, citation verification, and Policy C adaptive gating. | **COMPLETED / VERIFIED** |
-| **Stage 4** | **Evidence Sufficiency & Safety Routing** | Classification into explicit states (`SUPPORTED_BY_ACTIVE_CORPUS`, `POSSIBLE_MISMATCH`, `UNSUPPORTED_BY_ACTIVE_CORPUS`, `POTENTIAL_EMERGENCY`). | **COMPLETED / VERIFIED** |
-| **Stage 5** | **Conversational Clarification (Phase 7A/7B)** | Query understanding, ambiguity detection, structured conversation state, quick-select chips, and multi-turn state preservation. | **COMPLETED / VERIFIED** |
-| **Stage 6** | **Adaptive Clarification (Phase 7C)** | Mathematical Question-Utility model, 4 early stopping rules, duplicate question suppression, and turn-minimization engine. | **COMPLETED / VERIFIED** |
+### Core Design Principles
+- **Zero-hallucination evidence boundaries:** Extractive synthesis is separated by source (`ward_notes` vs `textbook`). Unconstrained external LLM generation is disabled by default (`GENERATION_ENABLED=false`).
+- **Ask the smallest number of useful questions:** Phase 7C Adaptive Clarification Planner uses a 6-factor question-utility model with early stopping and duplicate suppression.
+- **Cryptographic provenance:** Active surgical corpus assets are staged offline and validated against SHA-256 checksums (`backend/scripts/stage_rc_corpus_assets.py` & `backend/app/data/SURGICAL_CORPUS_CHECKSUMS.sha256`).
+- **Fail-closed security & privacy:** Separate signing keys per role, bounded streaming request caps, strict CSP/security headers, and explicit synthetic-voice attribution attestation.
 
 ---
 
-## 3. Current System Architecture
+## 2. Backend Security & Auth Hardening
 
-```
-                               ┌────────────────────────────────────────────────────────┐
-                               │        User Query (English / বাংলা / Banglish)         │
-                               └───────────────────────────┬────────────────────────────┘
-                                                           │
-                                                           ▼
-                               ┌────────────────────────────────────────────────────────┐
-                               │             Query Understanding Service                │
-                               │  - Intent & Language Detection (Auto / বাংলা / EN)     │
-                               │  - Extraction (body part, duration, severity, age)     │
-                               │  - Red Flag / Emergency Keyword Detection              │
-                               └───────────────────────────┬────────────────────────────┘
-                                                           │
-                                                           ▼
-                               ┌────────────────────────────────────────────────────────┐
-                               │           Structured Conversation State                │
-                               │  - Multi-Turn State (`ConversationContextState`)       │
-                               │  - Dimension Tracking (`asked_questions`)              │
-                               │  - Missing High-Value Fields Identification            │
-                               └───────────────────────────┬────────────────────────────┘
-                                                           │
-                                                           ▼
-                               ┌────────────────────────────────────────────────────────┐
-                               │         Adaptive Clarification Planner (Phase 7C)      │
-                               │  - 6-Factor Question-Utility Model:                    │
-                               │    Utility = G_ret + G_saf + R_amb + C_corp - P_red - P_unnec│
-                               │  - 4 Early Stopping Rules Evaluation                   │
-                               └─────────┬──────────────────────┬───────────────────────┘
-                                         │                      │
-                   [Clarification Needed]│                      │[Direct / Stopped]
-                                         ▼                      ▼
-               ┌───────────────────────────────┐  ┌─────────────────────────────────────┐
-               │    Clarification Response     │  │  Candidate B Retrieval Service      │
-               │  - Highest Utility Question   │  │  - Track A Lexical Normalization    │
-               │  - Observable Quick Chips     │  │  - Dense: multilingual-e5-small     │
-               │  - Context Update & Loop      │  │  - Cross-Encoder: bge-reranker-v2-m3│
-               └───────────────────────────────┘  │  - 0.85x Overview Debiasing         │
-                                                  │  - Candidate B Dual Fusion          │
-                                                  └──────────────────┬──────────────────┘
-                                                                     │
-                                                                     ▼
-                                                  ┌─────────────────────────────────────┐
-                                                  │    Evidence Sufficiency Router      │
-                                                  │  - Top Rerank Threshold (>= 0.65)   │
-                                                  │  - Out-of-Corpus Filter (< 0.40)    │
-                                                  └─────────┬─────────┬────────┬────────┘
-                                                            │         │        │
-                                   ┌────────────────────────┘         │        └────────────────────────┐
-                                   ▼                                  ▼                                 ▼
-                     ┌───────────────────────────┐      ┌───────────────────────────┐     ┌───────────────────────────┐
-                     │ Grounded Answer Response  │      │ Honest Abstention Response│     │ Emergency Response        │
-                     │ - Citations & Passages    │      │ - Irrelevant Cards Hidden │     │ - Emergency Protocols     │
-                     │ - Policy C Evidence Cards │      │ - Safe Non-Claim Guidance │     │ - Red Flag Escalation     │
-                     │ - Medical Disclaimers     │      │ - Clinician Advisory      │     │ - Immediate Help Hotlines │
-                     └───────────────────────────┘      └───────────────────────────┘     └───────────────────────────┘
-```
+Implemented in `backend/app/main.py`, `backend/app/core/auth.py`, `backend/app/api/auth_routes.py`, `backend/app/api/google_oauth.py`, and `backend/app/api/role_routes.py`:
+
+- **4 Pure-ASGI Security Middlewares (`backend/app/main.py`):**
+  1. `RequestBodySizeLimitMiddleware` — 128 KiB streaming body cap with HTTP-smuggling rejection (duplicate `Content-Length`, conflicting `Transfer-Encoding`).
+  2. `SlidingWindowRateLimitMiddleware` — bounded LRU per-endpoint sliding-window rate limits (fails closed with `503` on limiter errors).
+  3. `SanitizedInternalErrorMiddleware` — prevents leaking stack traces or sensitive DB strings in error responses.
+  4. `SecurityHeadersMiddleware` — attaches `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, strict `Content-Security-Policy`, and `Cache-Control: no-store` on sensitive endpoints and `>=400` responses.
+- **Authentication & RBAC (`backend/app/core/auth.py`):**
+  - Role-isolated HS256 signing secrets (`get_role_secret`, startup validation requiring strong UTF-8 byte lengths).
+  - Password hashing via PBKDF2-SHA256 (210,000 iterations, 16-byte salt, constant-time comparison).
+  - Token revocation (`jti` + `token_version` + `RevokedToken` table) and fail-closed CORS validation (`get_validated_cors_origins`).
+- **Cookie-Free Google Sign-In (`backend/app/api/google_oauth.py`):**
+  - OAuth 2.0 **PKCE S256** (`GET /auth/google/start`, `GET /auth/google/callback`) with `state` + `nonce` constant-time checks, delivering a single-use SHA-256-hashed handoff token in the URL `#fragment` redeemed via `POST /auth/google/session`.
+- **Database Schema & Migrations (`backend/alembic/versions/`):**
+  - `0001_initial_viva_schema.py`
+  - `0002_bounded_retention_purge_indexes.py`
+  - `0003_accounts_rbac_study.py`
+  - `0004_google_oauth.py`
 
 ---
 
-## 4. Current Active Corpus & Retrieval Foundation
+## 3. API Route Map
 
-The active application corpus consists of **119 Hybrid-600 semantic chunks** derived from **14 verified NHS clinical evidence sources** (`DOC-NHS-004` through `DOC-NHS-017`):
-
-| Source ID | Condition / Clinical Topic | Chunk Count |
-| :--- | :--- | :--- |
-| `DOC-NHS-004` | Asthma (First aid and management) | 18 chunks |
-| `DOC-NHS-005` | Burns and scalds | 5 chunks |
-| `DOC-NHS-006` | Cuts and grazes | 7 chunks |
-| `DOC-NHS-007` | Dehydration | 8 chunks |
-| `DOC-NHS-008` | Diarrhoea and vomiting | 8 chunks |
-| `DOC-NHS-009` | Headaches | 5 chunks |
-| `DOC-NHS-010` | High temperature (fever) in children | 7 chunks |
-| `DOC-NHS-011` | Anaphylaxis | 10 chunks |
-| `DOC-NHS-012` | Chest pain | 4 chunks |
-| `DOC-NHS-013` | Symptoms of a stroke | 3 chunks |
-| `DOC-NHS-014` | Sepsis | 15 chunks |
-| `DOC-NHS-015` | Meningitis | 16 chunks |
-| `DOC-NHS-016` | Nosebleed | 6 chunks |
-| `DOC-NHS-017` | Allergic rhinitis | 7 chunks |
-| **Total** | **14 Conditions** | **119 Chunks** |
-
-### Verified Retrieval Baseline:
-- **Active Strategy:** `CANDIDATE_B_CONTEXT_AWARE_DISAMBIGUATION` (independently validated from Phase 6K).
-- **Candidate B Freeze SHA-256:** `92224DC6CB0F81C92B8A2869AC562D6CC63B291E36D373F6FE22B524F594EC8A`.
-- **Parent Strategy 5 SHA-256:** `1cc216db046264d52bb05616e20123c71b77b56623b17a14c018d0e743ad86ae`.
-- **Corpus Manifest SHA-256:** `44D0602F730D6460E6FEFA431BD5C09005B48CE92B47D02832532E5868D4AA58`.
-
-> [!NOTE]
-> **Banglish Development Status:**  
-> Further Banglish vocabulary expansion remains future research work and must be evaluated as a separately versioned candidate. The validated Candidate B configuration remains frozen and untouched.
+- **System:** `GET /health`, `GET /ready`, `GET /corpus`
+- **Health Info & Retrieval:** `POST /query/understand`, `POST /retrieve`, `POST /chat`
+- **Surgical Viva Sessions:** `POST /sessions`, `POST /sessions/{session_id}/turns`, `POST /sessions/{session_id}/resume`, `DELETE /sessions/{session_id}`
+- **Auth & Google OAuth:** `POST /auth/register`, `POST /auth/login`, `POST /auth/change-password`, `POST /auth/logout`, `GET /auth/me`, `GET /auth/google/status`, `GET /auth/google/start`, `GET /auth/google/callback`, `POST /auth/google/session`
+- **Study Mode (RBAC):** `GET /study`, `GET /study/quota`, `POST /study/ask` (supports `X-Idempotency-Key` replay safety)
+- **Admin & Diagnostics (RBAC):** `GET /admin/accounts`, `POST /admin/entitlements/grant`, `GET /dev/diagnostics`
 
 ---
 
-## 5. Canonical User Flow: "amar paye betha, ki korbo?"
+## 4. Neural Tribute Voice Sidecar
 
-To demonstrate the difference between deterministic interrogation and adaptive clarification:
+The frontend connects to an optional decoupled voice microservice via `frontend/src/services/voiceClient.ts` (`VITE_VOICE_API_BASE_URL` or `${VITE_API_BASE_URL}/voice-api`, local proxy `:8010`).
 
-```
-[Turn 1]: User sends: "amar paye betha, ki korbo?"
-   ├── Query Understanding: Language=Banglish, Body Part="leg", Ambiguity=HIGH (Broad anatomical region).
-   ├── Adaptive Planner: Scores candidates (Sub-location=0.75, Mechanism=0.65, Duration=0.35).
-   ├── Question Selected: Sub-location ("পায়ের কোন অংশে ব্যথা হচ্ছে?").
-   ├── Quick Chips: [পায়ের পাতা] [গোড়ালি] [পিণ্ডলি] [হাঁটু] [উরু] (Observable anatomical regions only).
-   └── Context Updated: asked_questions=["sub_location"].
-
-[Turn 2]: User clicks [গোড়ালি] and inputs: "hatar somoy mochkay gechilo"
-   ├── Query Understanding: Sub-location="ankle", Mechanism="sprain/twist", Trauma=True.
-   ├── Adaptive Planner:
-   │    ├── Redundancy Checks: sub_location (-1.00), mechanism (-1.00).
-   │    ├── Topic Coverage: Ankle sprains/twists are detected as OUT-OF-CORPUS (NHS-004..017).
-   │    └── Early Stopping Rule B: UNSUPPORTED_TOPIC triggers immediately.
-   └── Response: Honest abstention explaining that ankle sprains are outside the active corpus,
-        suppressing irrelevant NHS burns/cuts cards, and providing general safe advice to rest,
-        elevate, and seek clinical evaluation.
-   └── Conversation terminates cleanly in 2 turns.
-```
+- Supports **OpenVoiceV2** and **IndicF5-Local** tiers (`VoiceHealth`, `VoiceStudioModal.tsx`, `AudioPlayButton.tsx`).
+- **Mandatory ethical attestation:** Playback is strictly blocked unless the response carries `X-AI-Synthetic-Attribution: AI-Synthetic-Tribute-Dr-Momenul-Islam-Verified`.
 
 ---
 
-## 6. Technology Stack
+## 5. Technology Stack
 
-- **Frontend (`frontend/`):**
-  - React 18 with TypeScript 5
-  - Tailwind CSS 3 for responsive clinical UI
-  - Vite 5 for bundling
-  - Lucide React icons
-  - Deployed static SPA: [https://drmomenul.vercel.app](https://drmomenul.vercel.app)
-- **Backend API (`backend/`):**
-  - FastAPI (Python 3.10+)
-  - Pydantic v2 schemas and validation
-  - Uvicorn ASGI server
-- **Retrieval & NLP Core:**
-  - Dense Bi-Encoder: `intfloat/multilingual-e5-small` (384-dim embeddings)
-  - Neural Cross-Encoder Reranker: `BAAI/bge-reranker-v2-m3`
-  - Normalization: Dual-track token normalizer, Bangla stemmer, and Banglish transliteration map
-- **Conversational & Generation Engine:**
-  - Query Understanding Service (rule-based slot filling and multilingual regex)
-  - Conversation State Service (Question-Utility planner, stopping rules, context tracking)
-  - `BaseLLMProvider` interface (OpenAI-compatible local/remote endpoints)
-  - `OutputValidator` for deterministic citation and evidence boundary verification
+- **Frontend (`frontend/`):** React 18, TypeScript 5.2, Vite 5, Tailwind CSS 3, Lucide React, EN/বাংলা UI (`src/i18n.ts`), dark/light mode with CSP-safe external `public/theme.js` preload, strict headers and catch-all SPA rewrite in `frontend/vercel.json`.
+- **Backend (`backend/`):** Python 3.12+, FastAPI, SQLAlchemy 2 (`asyncpg`), Alembic, PyTorch, `sentence-transformers` (`intfloat/multilingual-e5-small`), cross-encoder reranker (`BAAI/bge-reranker-v2-m3`), PyJWT.
+- **Deployment Configs:** Vercel frontend (`https://drmomenul.vercel.app`), Render Docker web service (`render.yaml`, `backend/Dockerfile`), PostgreSQL 16 TLS.
 
 ---
 
-## 7. Safety, Limitations & Known Open Issues
+## 6. Automated Verification
 
-### Engineering Validation vs. Clinical Validation:
-- **Engineering Validation [VERIFIED]:** The algorithmic accuracy of retrieval (Candidate B Recall@5: 100%, MRR: 0.7862), Question-Utility scoring, duplicate question elimination (0.00%), unnecessary clarification prevention (0.00%), and schema integrity are verified via automated pytest and locked benchmark suites.
-- **Clinical Validation [NOT CLINICALLY VALIDATED]:** The application has **not** been evaluated in clinical trials, has not received medical board approval, and is not certified for patient diagnosis, clinical triage, or therapy selection.
+The backend test suite under `backend/tests/` contains **404 `def test_` functions across 31 test files**, covering:
+- Retrieval, multilingual/Banglish normalization, and adaptive clarification (Phase 7C)
+- Accounts, RBAC isolation, and atomic Study Mode quota ledger (`test_phase_1_auth_rbac.py`, `test_phase_1_study_mode.py`)
+- Google OAuth PKCE & fragment handoff (`test_google_oauth.py`)
+- Security headers, smuggling rejection, rate limits, and error sanitization (`test_stage_3_2_security_hardening.py`)
+- Stage 3.2 runtime & PostgreSQL 16 concurrency integration (`integration/test_stage_3_2_runtime_integration.py`, `integration/test_package_6_postgres_live.py`)
 
-### Known Open Product/UX Issue:
-- **Irrelevant Evidence Exposure on Out-of-Corpus / Boundary Queries:** Phase 7C reduced irrelevant evidence exposure from 40.0% to 16.0% on its development benchmark, but did not eliminate the issue completely. This remains a **KNOWN OPEN PRODUCT/UX ISSUE** under active algorithmic refinement.
-
-### Key Operational Limitations:
-1. **No Autonomous Diagnosis:** Clarification questions gather observable context; they do not compute diagnostic probabilities or label medical conditions.
-2. **Limited Corpus Scope:** The active corpus is strictly limited to 14 NHS acute conditions. Symptoms outside these 14 conditions trigger explicit abstentions.
-3. **Retrieval Evidence Non-Equivalence:** High retrieval confidence indicates textual relevance to indexed NHS passages, not medical diagnosis.
-4. **Emergency Escalation:** Red flag detection is an automated software heuristic; users experiencing severe symptoms must seek emergency medical care immediately.
-
----
-
-## 8. Deployment & Environment Status
-
-| Environment | Host / URL | Role | Status |
-| :--- | :--- | :--- | :--- |
-| **Frontend Web App** | `https://drmomenul.vercel.app` | Interactive UI with quick chips, citations, and language selector | **DEPLOYED (Vercel SPA)** |
-| **Backend API** | `http://localhost:8000` | FastAPI server with Candidate B retrieval and Adaptive Planner | **DEVELOPMENT / LOCAL RUNTIME** |
-| **Production Backend** | *Pending Cloud Deployment* | Containerized microservice (e.g. Render) with cloud health checks | **NEXT (Phase 8A/8B)** |
-
-> [!IMPORTANT]
-> The backend is currently a **local/research runtime** unless independently verified otherwise. The complete end-to-end system is not yet fully production cloud-deployed.
-
----
-
-## 9. Development Roadmap
-
-### COMPLETED [VERIFIED]:
-- **Phase 1–5:** Foundation, document ingestion, baseline retrieval, cross-encoder reranking, and safety routing.
-- **Phase 6A–6K:** Corpus expansion (119 chunks), retrieval validation, Candidate B selection, and independent validation.
-- **Phase 7A:** Query understanding, ambiguity detection, evidence sufficiency routing, and response language preference.
-- **Phase 7B:** Multi-turn clarification and structured conversation state.
-- **Phase 7C:** Adaptive clarification and question-utility planning.
-
-### NEXT:
-- **Phase 8A: Production Backend Deployment Preparation:**
-  - Linux / cloud environment compatibility audit
-  - Render deployment package configuration (Dockerfile, entrypoints)
-  - Runtime model loading & corpus packaging
-  - CORS, environment variables, and production health checks
-  - Frontend API client configuration for remote endpoints
-- **Phase 8B: Backend Deployment + Vercel ↔ Render Integration:**
-  - Deployment of FastAPI backend to Render
-  - Full end-to-end integration and smoke testing between `drmomenul.vercel.app` and Render backend
-- **Phase 8C: Cloud Runtime & Performance Optimization:**
-  - Cold-start mitigation, model caching, and latency profiling
-
-### FUTURE:
-- **Phase 8D: LLM-Assisted Conversational Generation:**
-  - LLM-assisted conversational phrasing within strictly bounded evidence contexts
-- **Phase 8E: Multi-Turn Grounded Generation Evaluation:**
-  - End-to-end grounded generation evaluation across multi-turn dialogs
-- **Later Horizons:**
-  - Broader trusted-source coverage & Bangladesh-specific health guidance (DGHS, IEDCR)
-  - Privacy, telemetry, audit monitoring, and formal clinical governance
-  - External clinical review with qualified medical professionals
-
----
-
-## 10. Quickstart & Local Setup
-
-### Prerequisites
-- Python 3.10+
-- Node.js 18+ (with npm)
-
-### 1. Backend Server Setup
 ```bash
-# Navigate to project root
-cd "Dr. Md. Momenul Islam"
+# Run backend tests (Linux / macOS)
+PYTHONPATH=backend pytest backend/tests -q
 
-# Create and activate virtual environment
-python -m venv .venv
-.venv\Scriptsctivate       # Windows PowerShell
-# source .venv/bin/activate  # Linux / macOS
-
-# Install backend dependencies
-pip install -r backend/requirements.txt
-
-# Run FastAPI backend with Uvicorn
-$env:PYTHONPATH="backend"    # Windows PowerShell
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --app-dir backend
+# Verify surgical corpus SHA-256 staging (explicit source dir required; strictly offline)
+python3 backend/scripts/stage_rc_corpus_assets.py --source-dir /path/to/verified-corpus-assets
 ```
-The backend API is accessible at `http://localhost:8000`. Interactive OpenAPI documentation is at `http://localhost:8000/docs`.
 
-### 2. Frontend Setup
+---
+
+## 7. Quickstart (Local Development)
+
+### Backend
 ```bash
-# In a separate terminal
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+alembic upgrade head
+PYTHONPATH=. python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+### Frontend
+```bash
 cd frontend
 npm install
 npm run dev
 ```
-The frontend UI is accessible at `http://localhost:5173`.
 
-### 3. Running Automated Tests
-```bash
-# Run complete Phase 7C pytest test suite
-$env:PYTHONPATH="backend"
-pytest backend/tests/test_phase_7c_adaptive_clarification.py -v
-```
+*(Production build check: `npm run build` runs `tsc && vite build`.)*
 
 ---
 
-## 11. License & Attribution
+## 8. Honest Limitations & Open Items
 
-Developed for software engineering and clinical informatics research. Evidence passages are ingested from NHS.uk under the Open Government Licence v3.0 (OGL v3.0).
+1. **Clinical scope:** Health Info is bounded to **14 NHS acute conditions (119 chunks)**; topics outside this corpus abstain cleanly. Not clinically validated or certified for medical diagnosis.
+2. **Corpus staging dependency:** Large surgical corpus binaries (`.npy` embeddings & manifest JSON) are excluded from git and must be staged offline via `backend/scripts/stage_rc_corpus_assets.py` (see `backend/app/data/RC_CORPUS_ASSET_DEPENDENCY.md`).
+3. **CI & frontend tests:** GitHub Actions CI (`.github/workflows/ci.yml`) runs backend Python syntax checks plus frontend `typecheck` and production `build`. Frontend unit/E2E tests are not yet configured, and full ML-backed `pytest` runs remain local due to staged corpus assets and PyTorch model weight size.
+4. **Live backend hosting:** `render.yaml` is configured for Docker deployment; full live availability depends on active cloud database, environment secrets, and staged corpus assets.
+
+---
+
+## 9. License & Attribution
+
+Developed by **Ebnul Hasan Mahi** in memory of **Dr. Md. Momenul Islam**. Public health guidance passages are sourced from NHS.uk under the Open Government Licence v3.0 (OGL v3.0).
